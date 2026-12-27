@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 
@@ -13,6 +14,7 @@ from ymca.conversion import (
     resolve_bindings,
 )
 from ymca.errors import ApiError, ConfigError, UnsupportedOperationError, UserInputError
+from ymca.memo import SENTINEL_PAYEE_NAME
 from ymca.models import (
     AccountConfig,
     AccountSnapshot,
@@ -925,8 +927,8 @@ def test_build_prepared_conversion_prompts_when_no_bootstrap_or_state() -> None:
 
 
 def test_build_prepared_conversion_skips_missing_detail_404() -> None:
-    """List/delta can surface a row that get-by-id can no longer find."""
-    plan = _single_account_plan()
+    """Stale active summaries must not contribute alongside their replacements."""
+    plan = _tracked_hkd_plan()
 
     class _MissingDetailGateway(FakeGateway):
         def get_transaction_detail(
@@ -940,6 +942,34 @@ def test_build_prepared_conversion_skips_missing_detail_404() -> None:
                 )
             return super().get_transaction_detail(plan_id, transaction_id)
 
+    stale = RemoteTransaction(
+        id="txn-missing",
+        date=date(2026, 4, 10),
+        amount_milliunits=-7800,
+        memo=None,
+        account_id="acct-1",
+        transfer_account_id=None,
+        transfer_transaction_id=None,
+        deleted=False,
+        cleared="cleared",
+    )
+    posted = replace(
+        stale, id="posted", amount_milliunits=-1000, memo="[FX] -7.8 HKD (rate: 7.8 HKD/USD)"
+    )
+    tombstone = replace(
+        stale,
+        id="tombstone",
+        deleted=True,
+        amount_milliunits=-2000,
+        memo="[FX+] -15.6 HKD (rate: 7.8 HKD/USD)",
+    )
+    sentinel = replace(
+        stale,
+        id="sentinel",
+        payee_name=SENTINEL_PAYEE_NAME,
+        amount_milliunits=0,
+        memo="-15.60 HKD [YMCA-BAL]",
+    )
     gateway = _MissingDetailGateway(
         plans=(RemotePlan(id="plan-1", name="Example Plan"),),
         account_snapshots={
@@ -949,6 +979,18 @@ def test_build_prepared_conversion_skips_missing_detail_404() -> None:
             ),
         },
         transaction_details={
+            "txn-gone": RemoteTransactionDetail(
+                id="txn-gone",
+                date=stale.date,
+                amount_milliunits=stale.amount_milliunits,
+                memo=None,
+                account_id=stale.account_id,
+                transfer_account_id=None,
+                transfer_transaction_id=None,
+                deleted=True,
+                subtransaction_count=0,
+                cleared="cleared",
+            ),
             "txn-ok": RemoteTransactionDetail(
                 id="txn-ok",
                 date=date(2026, 4, 12),
@@ -965,16 +1007,11 @@ def test_build_prepared_conversion_skips_missing_detail_404() -> None:
             "acct-1": [
                 TransactionSnapshot(
                     transactions=(
-                        RemoteTransaction(
-                            id="txn-missing",
-                            date=date(2026, 4, 10),
-                            amount_milliunits=1000,
-                            memo=None,
-                            account_id="acct-1",
-                            transfer_account_id=None,
-                            transfer_transaction_id=None,
-                            deleted=False,
-                        ),
+                        stale,
+                        replace(stale, id="txn-gone"),
+                        posted,
+                        tombstone,
+                        sentinel,
                         RemoteTransaction(
                             id="txn-ok",
                             date=date(2026, 4, 12),
@@ -994,17 +1031,27 @@ def test_build_prepared_conversion_skips_missing_detail_404() -> None:
 
     prepared = build_prepared_conversion(
         plan=plan,
-        state=AppState(version=1, plans={}),
+        state=AppState(version=1, plans={"personal": PlanState("plan-1", {}, 41)}),
         gateway=gateway,
         selected_account_aliases=(),
-        bootstrap_since=date(2026, 4, 1),
+        bootstrap_since=None,
         prompt_for_start_date=lambda: date(2026, 4, 1),
     )
 
     reasons = {skip.transaction_id: skip.reason for skip in prepared.skipped}
-    assert reasons == {"txn-missing": "missing"}
+    assert reasons["txn-missing"] == "missing"
+    assert reasons["txn-gone"] == reasons["tombstone"] == "deleted"
     assert len(prepared.updates) == 1
     assert prepared.updates[0].request.transaction_id == "txn-ok"
+    (tracking,) = prepared.tracking
+    assert [(c.transaction_id, c.signed_source_milliunits) for c in tracking.contributions] == [
+        ("posted", -7800),
+        ("tombstone", 15600),
+    ]
+    assert tracking.new_balance_milliunits == -7800
+    (flip,) = tracking.memo_flips
+    assert flip.transaction_id == "posted"
+    assert flip.memo == "[FX+] -7.8 HKD (rate: 7.8 HKD/USD)"
 
 
 def test_build_prepared_conversion_reraises_non_404_detail_errors() -> None:

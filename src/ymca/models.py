@@ -121,6 +121,7 @@ class RemoteTransaction:
     payee_name: str | None = None
     cleared: ClearedStatus = "uncleared"
     paired_transfer_counted: bool | None = None
+    matched_transaction_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +151,7 @@ class RemoteTransactionDetail:
     approved: bool = False
     flag_color: str | None = None
     subtransactions: tuple[RemoteSubTransaction, ...] = ()
+    matched_transaction_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

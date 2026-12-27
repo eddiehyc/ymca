@@ -203,7 +203,7 @@ It stores:
 - A partial apply leaves the shared checkpoint unchanged and records progress for each selected alias. This keeps pending changes in omitted accounts visible and avoids applying a deleted row's balance reversal twice. The same rule applies to filtered bootstraps and rebuilds.
 - An apply covering every enabled account refreshes the shared checkpoint to the latest observed value. Each account retains its own checkpoint if it differs. Matching overrides are removed. Repeating the same alias selects it only once.
 - After writes, YMCA requests a delta for each selected account from its own preview snapshot. If that delta includes a deletion or an unrelated transaction, YMCA keeps that account's preview checkpoint so the next sync can process the change. Otherwise it saves the post-write value. The preview does not lock transactions against simultaneous edits.
-- **Every transactions fetch carries an explicit `since_date`.** YNAB's transactions endpoints silently window results to roughly the trailing 12 months when `since_date` is omitted — even when `last_knowledge_of_server` is supplied. When no user-facing date applies (delta runs, rebuild full scans, the post-write knowledge refresh), YMCA sends the fixed floor `FULL_HISTORY_SINCE_DATE` (`2000-01-01`) to disable the window; a `--bootstrap-since` date always wins when provided. Without the floor, rebuild would drop rows older than the window and delta runs would never surface edits to old rows (edge case E32 in `docs/edge-cases.md`).
+- **Every transaction list request carries an explicit `since_date`.** YNAB otherwise limits results to roughly the trailing 12 months, even with `last_knowledge_of_server`. Delta requests, rebuild scans and the post-write refresh use `FULL_HISTORY_SINCE_DATE` (`2000-01-01`) to include older rows (E32). Bootstrap requests use the chosen start date. The register lookup for matched imports starts at the earliest affected date (§7.1).
 
 ## 7. Conversion Semantics
 
@@ -213,12 +213,15 @@ It stores:
 - fetch transactions account-by-account
 - process linked transfers only once per pair
 
+Before pairing transfers, converting amounts or tracking balances, YMCA checks active delta rows linked by `matched_transaction_id`, including any active partner present in the delta. It reads the register once per affected account from the earliest active match date, omitting `last_knowledge_of_server`. YMCA skips linked rows absent from the active register. The lookup supplies no additional transactions or sync checkpoint. Bootstrap and rebuild scans already read the register and need no extra match lookup.
+
 ### 7.2 Skip Rules
 
 The main CLI skips:
 
 - deleted transactions
-- missing transactions (list/delta surfaced an id that `get_transaction_by_id` returns as YNAB `404.2 resource_not_found`)
+- hidden matched imports (`hidden-import`), identified by register membership before detail requests (E38)
+- transactions that disappear between listing and detail lookup (`missing` on HTTP 404, E33)
 - split transactions
 - transactions already containing the current `[FX]` marker
 - transactions containing the legacy `(... FX rate: ...)` marker
@@ -430,9 +433,10 @@ The classifier is driven by a memo-ledger rule. Every FX-converted row carries a
 
 Concretely, for every tracked account on a normal (non-rebuild) `ymca sync` run:
 
-1. Fetch the account's delta or bootstrap window (§6).
+1. Fetch the account's delta or bootstrap window (§6) and exclude hidden matched imports (§7.1).
 2. **Locate the prior sentinel.** Use the active sentinel in the fetched rows. If a limited fetch omitted it, try the saved transaction ID. Reject a missing, deleted, renamed or wrong-account row. When there is no usable ID, search this account's history from `FULL_HISTORY_SINCE_DATE` with no knowledge filter. Skip that extra request if the original fetch already covered all history. Only the active sentinel from this search contributes to the prior balance. Other rows and the search's checkpoint stay outside the sync.
 3. For each returned transaction:
+   - **Exclude stale conversion candidates** if the detail request returns 404 or reports deletion (E33). Rows already marked deleted in the delta still follow the reversal rule above.
    - **Sentinel transaction** (payee matches `[YMCA] Tracked Balance`): skip.
    - **Split transaction**: skip (already skipped from the FX path).
    - **Unmarked, not deleted**: goes through the normal FX conversion path. The marker written at convert time is the bracket that matches the current counted state: non-transfers use `[FX+]` when `should_be_counted` is true and `[FX]` otherwise; tracked transfers may instead use `[FX→]` or `[FX←]` when only one side is currently counted. Balance contribution is the YNAB `amount_milliunits` (still in source currency at this point) when `should_be_counted` is true, zero otherwise.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -9,13 +10,18 @@ from tests.integration.helpers import (
     GBP_ACCOUNT_NAME,
     HKD_ACCOUNT_NAME,
     HKD_SECONDARY_ACCOUNT_NAME,
+    TEARDOWN_RESERVE,
+    BudgetExceededError,
+    CountingYnabClient,
     IntegrationCleanupError,
+    UnsafeWriteError,
     clear_active_plan_transactions,
     ensure_integration_accounts,
     find_transactions_by_payee_names,
     transaction_ids_by_payee_name,
 )
 from ymca.models import AccountSnapshot, RemoteAccount
+from ymca.ynab_client import YnabClient
 
 
 @dataclass
@@ -186,6 +192,31 @@ def test_transaction_ids_by_payee_name_returns_ids_keyed_by_payee_name() -> None
         "first": "txn-1",
         "second": "txn-2",
     }
+
+
+def test_only_final_cleanup_can_use_reserved_calls_on_the_test_plan() -> None:
+    with patch("tests.integration.helpers.ynab.TransactionsApi") as api:
+        gateway = CountingYnabClient(YnabClient("unused"), Mock(), budget=1)
+    gateway.set_allowed_write_plan_id("test-plan")
+    rows = [SimpleNamespace(id=f"txn-{index}") for index in range(TEARDOWN_RESERVE - 2)]
+    empty = SimpleNamespace(data=SimpleNamespace(transactions=[]))
+    api.return_value.get_transactions.side_effect = [
+        empty,
+        SimpleNamespace(data=SimpleNamespace(transactions=rows)),
+        empty,
+    ]
+    gateway.list_plan_transactions_raw("test-plan")
+    with pytest.raises(BudgetExceededError):
+        gateway.list_plan_transactions_raw("test-plan")
+    with pytest.raises(UnsafeWriteError):
+        gateway.clear_for_teardown("other-plan")
+
+    gateway.clear_for_teardown("test-plan")
+    assert api.return_value.delete_transaction.call_count == len(rows)
+    assert gateway.call_count == 1 + TEARDOWN_RESERVE
+    assert gateway.budget == 1
+    with pytest.raises(BudgetExceededError):
+        gateway.list_plan_transactions_raw("test-plan")
 
 
 def test_clear_active_plan_transactions_retries_transient_delete(

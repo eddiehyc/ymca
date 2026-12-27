@@ -146,9 +146,9 @@ A `429 Too Many Requests` from YNAB triggers one retry after honoring `Retry-Aft
 
 ### E20. Per-session budget cap
 
-If the integration harness makes more than the configured number of SDK calls in a session (default 150), it aborts with `BudgetExceededError`. This protects the YNAB API key from being locked out during a buggy run.
+After 150 SDK calls, setup and workflow tests stop with `BudgetExceededError`. The final cleanup can use up to 20 additional calls to delete remaining rows and verify the dedicated plan is empty. The same plan guard applies throughout.
 
-- Integration: [`tests/integration/helpers.py`](../tests/integration/helpers.py) — `CountingYnabClient._check_budget`.
+The [cleanup tests](../tests/unit/test_integration_helpers.py) exercise the reserve and plan guard in [the integration harness](../tests/integration/helpers.py).
 
 ### E21. Zero-amount non-transfer contributing to tracked balance
 
@@ -270,19 +270,18 @@ Observed consequences before the fix:
 - `--rebuild-balance` full scans silently dropped every row older than 12 months, undercounting the tracked balance by exactly the sum of the aged-out cleared rows (discovered live: a rebuild missed an account's first two months — including its Starting Balance — once the account crossed the 12-month mark, while the drift check correctly compared against YNAB's full-history `cleared_balance` header).
 - Delta runs could never see edits (e.g. un-clearing) made to rows older than the window, so the memo ledger would drift silently.
 
-Fix: every transactions fetch sends an explicit `since_date`. When no user-facing date applies, `FULL_HISTORY_SINCE_DATE` (`2000-01-01`, defined in `ymca.conversion`) is sent as a floor; a fixed floor is used instead of the plan's `first_month` because YNAB allows transactions backdated before plan creation. A user-provided `--bootstrap-since` date still takes precedence. The integration cleanup sweep passes the same floor so backdated seed rows cannot survive the plan wipe.
+Every transaction list request sends an explicit `since_date`. Full scans and deltas use `FULL_HISTORY_SINCE_DATE` (`2000-01-01`, defined in `ymca.conversion`) because YNAB allows transactions backdated before plan creation. A bootstrap uses the chosen start date and a match lookup uses the earliest affected date (E38). The integration cleanup sweep passes the full-history floor so backdated seed rows cannot survive the plan wipe.
 
 - Unit: [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_build_prepared_conversion_delta_fetch_carries_since_date_floor`, `test_build_prepared_conversion_rebuild_balance_full_scans_only_tracked_accounts` (floor on full scans), `test_execute_conversion_saves_follow_up_server_knowledge` (floor on the post-write knowledge refresh).
 - Integration: [`tests/integration/test_sync_full_history_window.py`](../tests/integration/test_sync_full_history_window.py) — seeds a cleared row backdated ~14 months and asserts a rebuild full scan against the live API still fetches, converts, and counts it.
 
-### E33. Transaction detail 404 after list/delta surfaces the id
+### E33. A transaction disappears after the list request
 
-YNAB account transaction lists (including knowledge deltas) can return a transaction id that a subsequent `GET .../transactions/{id}` rejects with `404.2 resource_not_found`. Soft-deleted rows normally arrive with `deleted: true` and are skipped earlier; this path covers hard-missing ids (or a race where the row vanishes between list and detail).
+An active conversion candidate can disappear between the list and detail requests. As a fallback, YMCA excludes the stale row from conversion and tracking if the detail request returns 404 (`missing`) or reports deletion (`deleted`). Other detail errors abort the run. A row already marked deleted in the delta still reverses any previous contribution (E23). A missing sentinel triggers discovery (E29).
 
-The FX candidate loop catches that 404, skips the row with reason `missing`, and continues preparing other candidates. Non-404 detail failures still abort. Adapter errors for `get_transaction_detail` include `transaction_id=` so remaining failures are diagnosable. A missing sentinel triggers discovery (E29). YMCA excludes missing transfer legs from the balance.
+The adapter includes `transaction_id=` in detail errors for diagnosis. The live API cannot reliably reproduce a deletion between requests, so the unit tests simulate this race.
 
 - Unit: [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_build_prepared_conversion_skips_missing_detail_404`, `test_build_prepared_conversion_reraises_non_404_detail_errors`; [`tests/unit/test_ynab_client.py`](../tests/unit/test_ynab_client.py) — `test_ynab_client_get_transaction_detail_wraps_exception`.
-- Integration: not forced live (requires a list/detail inconsistency the API does not expose for seeding).
 
 ### E34. Row entered as cleared drifts against the pre-conversion `cleared_balance`
 
@@ -315,3 +314,11 @@ The [CLI tests](../tests/unit/test_cli.py) cover state-only confirmation, invali
 The post-write refresh can include a transaction that changed while the preview was open. If a row is unrelated to the writes or was deleted, YMCA keeps the affected account's preview checkpoint. The next sync picks up the change. Avoid editing the same transactions or running a second sync while a preview is open, since applying uses the prepared amounts and memos.
 
 The [offline workflows](../tests/workflows/test_offline_workflows.py) add a transaction during confirmation. The [live session](../tests/integration/test_z_integration_session_workflow.py) clears a different transaction during confirmation and verifies the next delta counts it.
+
+### E38. A matched bank import appears twice in a delta
+
+When a posted import matches an uncleared register entry, the delta can show both rows as active and cleared. YMCA checks active rows linked by `matched_transaction_id` against the account's regular register (§7.1 of [the spec](spec.md)). It skips a linked row absent from the register as `hidden-import` before any detail request, transfer pairing, conversion or balance calculation. A visible entry can move from `[FX]` to `[FX+]` and contribute its source amount once.
+
+The [live regression](../tests/integration/test_sync_matched_import.py) matches a $13.50 import to a £10 purchase already converted to $13.50. Counting both rows used to record £23.50 of spending. The correct sentinel shows `-10.00 GBP [YMCA-BAL]`. The [unit tests](../tests/unit/test_matched_imports.py) cover the register lookup and skip decisions.
+
+If an earlier sync saved an incorrect balance, preview `ymca sync --account ALIAS --rebuild-balance` and review the result before confirming.

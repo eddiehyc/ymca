@@ -55,12 +55,10 @@ would lose protection against writes to the wrong plan.
 """
 
 DEFAULT_SESSION_BUDGET = 150
-"""Per-session API-call budget.
+"""API calls available to setup and workflow tests."""
 
-Set well below the YNAB 200 req/hour cap to keep headroom for retries, other
-tooling the developer may run in parallel, and at least one immediate re-run
-on a failure.
-"""
+TEARDOWN_RESERVE = 20
+"""Additional calls reserved for the final delete sweep and empty-plan check."""
 
 DEFAULT_CLEANUP_SWEEPS = 3
 DEFAULT_CLEANUP_RETRY_ATTEMPTS = 3
@@ -99,13 +97,13 @@ class _CallCounter:
     count: int = 0
 
     def tick(self) -> int:
-        self.count += 1
-        if self.count > self.budget:
+        if self.count >= self.budget:
             raise BudgetExceededError(
                 f"Integration session exceeded {self.budget} API calls. "
                 "If this is expected, raise DEFAULT_SESSION_BUDGET in "
                 "tests/integration/helpers.py and update docs/testing.md."
             )
+        self.count += 1
         return self.count
 
 
@@ -142,6 +140,15 @@ class CountingYnabClient:
     @property
     def budget(self) -> int:
         return self._counter.budget
+
+    def clear_for_teardown(self, plan_id: str) -> None:
+        """Leave room to clean the test plan even if a workflow exhausted its budget."""
+        self._guard_write(plan_id)
+        self._counter.budget += TEARDOWN_RESERVE
+        try:
+            clear_active_plan_transactions(self, plan_id)
+        finally:
+            self._counter.budget -= TEARDOWN_RESERVE
 
     def list_plans(self, *, include_accounts: bool = False) -> tuple[RemotePlan, ...]:
         return self._invoke(

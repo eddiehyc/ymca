@@ -292,6 +292,9 @@ class YnabClient:
             account_id=str(raw_transaction.account_id),
             transfer_account_id=_optional_string(raw_transaction.transfer_account_id),
             transfer_transaction_id=_optional_string(raw_transaction.transfer_transaction_id),
+            matched_transaction_id=_optional_string(
+                getattr(raw_transaction, "matched_transaction_id", None)
+            ),
             deleted=bool(raw_transaction.deleted),
             payee_id=_optional_string(getattr(raw_transaction, "payee_id", None)),
             payee_name=_optional_string(getattr(raw_transaction, "payee_name", None)),
@@ -308,6 +311,9 @@ class YnabClient:
             account_id=str(raw_transaction.account_id),
             transfer_account_id=_optional_string(raw_transaction.transfer_account_id),
             transfer_transaction_id=_optional_string(raw_transaction.transfer_transaction_id),
+            matched_transaction_id=_optional_string(
+                getattr(raw_transaction, "matched_transaction_id", None)
+            ),
             deleted=bool(raw_transaction.deleted),
             subtransaction_count=len(raw_subtransactions),
             payee_id=_optional_string(getattr(raw_transaction, "payee_id", None)),

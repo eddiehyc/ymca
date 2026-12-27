@@ -190,7 +190,7 @@ def _teardown_session_transactions(
     into an error at process shutdown.
     """
     try:
-        _clear_test_plan_transactions(gateway, plan)
+        gateway.clear_for_teardown(plan.id)
     except Exception as exc:
         warnings.warn(
             (

@@ -81,19 +81,9 @@ ambiguous duplicates.
 
 ### 3.2 Rate-Limit Strategy
 
-The YNAB API caps at **200 requests per hour per API key**. The integration harness is designed to stay well under this cap so developers can run the suite multiple times per hour:
+The YNAB API caps at **200 requests per hour per API key**. A full live run including the matched-import test can exceed 150 calls during cleanup. Allow room for other uses of the same key before running the suite again.
 
-| Phase | Approximate request count |
-|-------|---------------------------|
-| Session setup (`list_plans`, `list_accounts`, one `list_transactions_by_account` per account, leftover sweep) | 6 – 10 |
-| Shared seed (`create_transactions` batch) | 1 |
-| Per workflow test (list delta + optional update batch) | ~3 |
-| Session teardown (one `delete_transaction` per created transaction) | ~20 |
-| **Total per session** | **~50** |
-
-Guardrails:
-
-- `CountingYnabClient` wraps the real adapter, counts every SDK call, and raises `BudgetExceededError` if the per-session count exceeds a configurable budget (default `150`).
+- `CountingYnabClient` counts each SDK call and limits setup and workflow tests to 150 calls. Only the final cleanup can use another 20 calls for deletes and verification, bringing the maximum to 170. This keeps cleanup available even if a test hits the limit (E20).
 - 429 responses trigger a single retry after honoring the `Retry-After` header; a second 429 fails fast with an actionable message.
 - Every write (`update_transaction`, `update_transactions`, `delete_transaction`) is gated by a runtime check that the target `plan_id` equals the resolved test plan ID.
 - Cleanup uses multiple sweep passes and retries transient `429`/`5xx` failures so one flaky delete does not leave the plan dirty for the next run.
@@ -119,9 +109,12 @@ Every integration run:
    `YNAB_INTEGRATION_LEAVE_DIRTY` is set to `1`/`true`/`yes` (inspect the plan in
    the YNAB UI; the next session still wipes at startup).
 
-The harness treats all seeded rows as normal manually entered transactions. It
-does **not** rely on `import_id` tagging. Tests identify their own seeded rows
-using unique payee names and other transaction content that they control.
+Most tests seed manually entered transactions. The [matched-import regression](../tests/integration/test_sync_matched_import.py)
+also supplies a fresh `import_id` to trigger YNAB's automatic matching of a
+posted import to an uncleared register entry. The API excludes the bank's
+pending section. The test checks that YMCA skips the hidden import and
+counts the visible purchase once (E38). Cleanup covers the entire dedicated
+plan regardless of how the rows were created.
 
 ### 3.4 YNAB Soft-Delete Behavior
 
@@ -143,7 +136,7 @@ When you discover a new workflow or edge case:
 1. **Document first.** Add an entry to [workflows.md](workflows.md) or [edge-cases.md](edge-cases.md) describing what the case is and what the expected behavior should be. This is required by `AGENTS.md`.
 2. **Unit test.** Add a unit test that covers the business logic in isolation using `FakeGateway`.
 3. **Integration test.** Add an integration test (marked `@pytest.mark.integration`) that exercises the case through the real adapter against the test plan when the behavior belongs to the supported CLI or adapter surface. Deprecated one-off scripts stay unit-tested only unless explicitly promoted back into supported functionality.
-4. **Budget check.** After adding an integration test, run the full suite and confirm the per-session request count stays under the 150-call budget. If you need more, raise it explicitly in `tests/integration/helpers.py` and note the new budget here.
+4. **Budget check.** After adding an integration test, run the full suite and confirm workflows stay within 150 calls and teardown completes without a warning. Document any changes to the budgets in `tests/integration/helpers.py` here.
 
 ## 5. Where Things Live
 

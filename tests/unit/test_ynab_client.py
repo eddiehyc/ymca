@@ -97,6 +97,7 @@ def _make_transaction(
     account_id: str = "acct",
     transfer_account_id: str | None = None,
     transfer_transaction_id: str | None = None,
+    matched_transaction_id: str | None = None,
     deleted: bool = False,
     payee_id: str | None = None,
     payee_name: str | None = None,
@@ -114,6 +115,7 @@ def _make_transaction(
         account_id=account_id,
         transfer_account_id=transfer_account_id,
         transfer_transaction_id=transfer_transaction_id,
+        matched_transaction_id=matched_transaction_id,
         deleted=deleted,
         payee_id=payee_id,
         payee_name=payee_name,
@@ -309,7 +311,11 @@ def test_ynab_client_list_transactions_by_account_maps_snapshot(
             return SimpleNamespace(
                 data=SimpleNamespace(
                     transactions=[
-                        _make_transaction(payee_id="11111111-1111-1111-1111-111111111111")
+                        _make_transaction(
+                            payee_id="11111111-1111-1111-1111-111111111111",
+                            matched_transaction_id="import-1",
+                        ),
+                        _make_transaction(id_="t2"),
                     ],
                     server_knowledge=99,
                 )
@@ -331,6 +337,8 @@ def test_ynab_client_list_transactions_by_account_maps_snapshot(
     assert snapshot.server_knowledge == 99
     assert snapshot.transactions[0].id == "t1"
     assert snapshot.transactions[0].payee_id == "11111111-1111-1111-1111-111111111111"
+    assert snapshot.transactions[0].matched_transaction_id == "import-1"
+    assert snapshot.transactions[1].matched_transaction_id is None
 
 
 def test_ynab_client_list_transactions_by_account_wraps_exception(
@@ -361,6 +369,7 @@ def test_ynab_client_get_transaction_detail_maps_subtransaction_count(
             assert plan_id == "p1"
             assert transaction_id == "t1"
             transaction = _make_transaction(
+                matched_transaction_id="import-1",
                 payee_id="11111111-1111-1111-1111-111111111111",
                 payee_name="Transfer : Cash",
                 category_id="22222222-2222-2222-2222-222222222222",
@@ -395,6 +404,7 @@ def test_ynab_client_get_transaction_detail_maps_subtransaction_count(
     with YnabClient("secret") as client:
         detail = client.get_transaction_detail("p1", "t1")
     assert detail.subtransaction_count == 2
+    assert detail.matched_transaction_id == "import-1"
     assert detail.payee_id == "11111111-1111-1111-1111-111111111111"
     assert detail.category_id == "22222222-2222-2222-2222-222222222222"
     assert detail.cleared == "cleared"

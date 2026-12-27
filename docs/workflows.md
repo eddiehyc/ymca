@@ -96,6 +96,8 @@ Script: [`deprecated/one_off_scripts/get_account_delta.py`](../deprecated/one_of
 
 Enable `track_local_balance: true` to maintain a source-currency balance on a zero-amount, reconciled transaction with payee `[YMCA] Tracked Balance`. Clearing a transaction adds its value. Deleting or unclearing it reverses that contribution (E23). Quiet deltas leave the sentinel untouched.
 
+When a posted import matches an uncleared entry, the delta can contain both records. Sync checks the account register once for all matches in that delta and counts only the visible entry (E38). The [matched-import test](../tests/integration/test_sync_matched_import.py) exercises YNAB's matching and checks the saved balance.
+
 An account added on another device can already have a sentinel outside the current delta. YMCA reuses that row and caches its ID on apply, even when the memo needs no update. The [sentinel discovery workflows](../tests/workflows/test_sentinel_discovery.py) and [live session](../tests/integration/test_z_integration_session_workflow.py) cover this case.
 
 Transfers share one memo. Directional markers (`[FX→]` / `[FX←]`) identify the counted side when only one has cleared. If a split transfer needs a memo change, YMCA stops and asks for a manual edit in YNAB. The drift check warns when the tracked balance differs from the projected cleared balance by over `0.02` stronger-currency units (E34).

@@ -166,12 +166,13 @@ def build_prepared_conversion(
         prompt_for_start_date=prompt_for_start_date,
         rebuild_balance=rebuild_balance,
     )
-    fetched_items, fetched_knowledge = _fetch_transactions_for_accounts(
+    fetched_items, fetched_knowledge, skipped = _fetch_transactions_for_accounts(
         bindings=bindings,
         selected_accounts=selected_accounts,
         gateway=gateway,
         account_sync_requests=account_sync_requests,
     )
+    fetched_count = len(fetched_items) + len(skipped)
     fetched_items = _attach_transfer_pair_counted_state(
         plan=plan,
         bindings=bindings,
@@ -181,7 +182,6 @@ def build_prepared_conversion(
     )
 
     updates: list[PreparedUpdate] = []
-    skipped: list[SkippedTransaction] = []
     candidate_items: list[tuple[AccountConfig, RemoteTransaction]] = []
     saved_sentinel_ids: Mapping[str, str] = (
         dict(prior_plan_state.sentinel_ids) if prior_plan_state is not None else {}
@@ -228,6 +228,7 @@ def build_prepared_conversion(
     skipped.extend(transfer_skips)
 
     pending_conversion_deltas: dict[str, int] = defaultdict(int)
+    unavailable_ids: set[str] = set()
     alias_by_account_id = {
         resolved_id: alias for alias, resolved_id in bindings.account_ids.items()
     }
@@ -237,6 +238,7 @@ def build_prepared_conversion(
             detail = gateway.get_transaction_detail(bindings.plan_id, transaction.id)
         except ApiError as exc:
             if _is_not_found_api_error(exc):
+                unavailable_ids.add(transaction.id)
                 skipped.append(
                     SkippedTransaction(
                         transaction_id=transaction.id,
@@ -249,6 +251,8 @@ def build_prepared_conversion(
             raise
         detail_skip_reason = _detail_skip_reason(detail)
         if detail_skip_reason is not None:
+            if detail.deleted:
+                unavailable_ids.add(transaction.id)
             skipped.append(
                 SkippedTransaction(
                     transaction_id=detail.id,
@@ -278,11 +282,18 @@ def build_prepared_conversion(
     split_skipped_ids = {
         entry.transaction_id for entry in skipped if entry.reason == "split"
     }
+    # An active row can disappear between the list and detail requests.
+    # Keep actual delta deletions so they can reverse prior [FX+] contributions.
+    tracking_items = (
+        [item for item in fetched_items if item[1].id not in unavailable_ids]
+        if unavailable_ids
+        else fetched_items
+    )
     tracking = _build_tracking_updates(
         plan=plan,
         bindings=bindings,
         selected_accounts=selected_accounts,
-        fetched_items=fetched_items,
+        fetched_items=tracking_items,
         split_skipped_ids=split_skipped_ids,
         rebuild=rebuild_balance,
         now_utc=now_utc or datetime.now(UTC),
@@ -301,7 +312,7 @@ def build_prepared_conversion(
             account_sync_requests if len(set(account_sync_requests.values())) > 1 else {}
         ),
         queried_account_ids=tuple(bindings.account_ids[alias] for alias in account_sync_requests),
-        fetched_transactions=len(fetched_items),
+        fetched_transactions=fetched_count,
         fetched_server_knowledge=max(fetched_knowledge.values()),
         fetched_account_knowledge=fetched_knowledge,
         updates=tuple(updates),
@@ -530,6 +541,7 @@ def _fetch_saved_sentinel(
         account_id=detail.account_id,
         transfer_account_id=detail.transfer_account_id,
         transfer_transaction_id=detail.transfer_transaction_id,
+        matched_transaction_id=detail.matched_transaction_id,
         deleted=detail.deleted,
         payee_id=detail.payee_id,
         payee_name=detail.payee_name,
@@ -757,14 +769,18 @@ def _fetch_transactions_for_accounts(
     selected_accounts: tuple[AccountConfig, ...],
     gateway: YnabGateway,
     account_sync_requests: Mapping[str, SyncRequest],
-) -> tuple[list[tuple[AccountConfig, RemoteTransaction]], dict[str, int]]:
+) -> tuple[
+    list[tuple[AccountConfig, RemoteTransaction]], dict[str, int], list[SkippedTransaction]
+]:
     fetched_items: list[tuple[AccountConfig, RemoteTransaction]] = []
     fetched_knowledge: dict[str, int] = {}
+    skipped: list[SkippedTransaction] = []
     for account in selected_accounts:
         request = account_sync_requests[account.alias]
+        account_id = bindings.account_ids[account.alias]
         snapshot = gateway.list_transactions_by_account(
             bindings.plan_id,
-            bindings.account_ids[account.alias],
+            account_id,
             since_date=(
                 request.since_date
                 if request.since_date is not None
@@ -773,11 +789,51 @@ def _fetch_transactions_for_accounts(
             last_knowledge_of_server=request.last_knowledge_of_server,
         )
         fetched_knowledge[account.alias] = snapshot.server_knowledge
+        hidden_ids = (
+            _hidden_import_ids(gateway, bindings.plan_id, account_id, snapshot.transactions)
+            if request.last_knowledge_of_server is not None
+            else set()
+        )
         for transaction in snapshot.transactions:
+            if transaction.id in hidden_ids:
+                skipped.append(
+                    SkippedTransaction(
+                        transaction_id=transaction.id,
+                        date=transaction.date,
+                        account_alias=account.alias,
+                        reason="hidden-import",
+                    )
+                )
+                continue
             fetched_items.append((account, transaction))
 
     fetched_items.sort(key=lambda item: (item[1].date, item[1].id))
-    return fetched_items, fetched_knowledge
+    return fetched_items, fetched_knowledge, skipped
+
+
+def _hidden_import_ids(
+    gateway: YnabGateway,
+    plan_id: str,
+    account_id: str,
+    delta: Sequence[RemoteTransaction],
+) -> set[str]:
+    """A delta can expose both sides of a match. Only the register shows visibility."""
+    linked_ids: set[str] = set()
+    for row in delta:
+        if row.matched_transaction_id is not None:
+            linked_ids.update((row.id, row.matched_transaction_id))
+
+    matched = [row for row in delta if not row.deleted and row.id in linked_ids]
+    if not matched:
+        return set()
+
+    # Read once per account, even for multiple pairs. Use only membership here.
+    # Other register rows and its newer checkpoint belong to a future sync.
+    register = gateway.list_transactions_by_account(
+        plan_id, account_id, since_date=min(row.date for row in matched)
+    )
+    visible_ids = {row.id for row in register.transactions if not row.deleted}
+    return {row.id for row in matched if row.id not in visible_ids}
 
 
 def _group_update_requests_by_account(
