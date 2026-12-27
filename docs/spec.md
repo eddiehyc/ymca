@@ -61,12 +61,12 @@ Prints the same this-run and rolling-hour YNAB request counters as `config check
 
 ### 3.4 `ymca sync [--account ALIAS]... [--apply] [--bootstrap-since YYYY-MM-DD] [--rebuild-balance]`
 
-- dry-run by default
-- writes only when `--apply` is present
-- uses saved `server_knowledge` when available
-- if `--bootstrap-since` is supplied, it takes precedence for that run and ignores saved `server_knowledge`
-- prompts for a bootstrap date if no local `server_knowledge` exists and no bootstrap date is supplied
-- saves refreshed `server_knowledge` after successful apply runs
+- shows a dry-run preview by default. When input and output are terminals, asks `Apply these changes and save sync state? [y/N]` after the preview, even when only local state would change
+- accepts `y` or `yes` case-insensitively to apply the prepared changes in the same client session. Confirmation adds no API calls. Enter, `n`, `no` or EOF leave the run dry. Other answers repeat the prompt
+- skips confirmation with `--apply`. Redirected input or output keeps the default run dry
+- uses the saved checkpoint for each account (§6). An explicit `--bootstrap-since` overrides all selected checkpoints for this run
+- asks once for a bootstrap date for selected accounts that have no checkpoint and need a start date
+- saves sync progress only for the accounts included in a successful apply
 - if `--rebuild-balance` is supplied, switches tracked accounts into full-scan mode (see §12); mutually exclusive with `--bootstrap-since`
 - prints prepared updates, skipped rows, and local-currency tracking in aligned tables
 - prints `YNAB API requests: N this run; M / 200 in the rolling hour` for HTTP calls made during the run (reads, writes, and the post-apply knowledge refresh). Empty batch updates are not counted. `M` includes earlier runs still inside the trailing hour.
@@ -178,6 +178,8 @@ plans:
     account_ids:
       hkd_wallet: 11111111-1111-1111-1111-111111111111
     server_knowledge: 42
+    account_server_knowledge:
+      hkd_wallet: 47
     sentinel_ids:
       hkd_wallet: 22222222-2222-2222-2222-222222222222
 ```
@@ -188,18 +190,19 @@ It stores:
 
 - resolved YNAB budget IDs
 - resolved YNAB account IDs
-- `server_knowledge` per configured plan alias from the config file
-- `sentinel_ids` per configured plan alias: a map of tracked-account aliases to the YNAB transaction id of that account's local-currency sentinel (see §12). Omitted entirely for plans with no tracked accounts. Required so quiet delta runs can still locate the sentinel, which otherwise would not appear in the delta because `server_knowledge` already advanced past its last write.
+- `server_knowledge`, the shared checkpoint for each plan. It can be null before the first full apply
+- `account_server_knowledge`, an optional map of account aliases to integer checkpoints that differ from the shared value. Older state files use the shared value for every account
+- `sentinel_ids`, an optional map of account aliases to tracked balance transaction IDs (§12). These allow a direct lookup when a delta omits an unchanged sentinel
 - `api_request_times`: UTC timestamps of YNAB HTTP calls made by this CLI on this machine. Used to estimate usage against YNAB's **200 requests per rolling hour** cap. The list is local-only, omitted when empty, and pruned to the trailing hour on every write. It is not YNAB's server-side remaining quota.
 
 ## 6. Sync Model
 
 - YNAB delta sync is the default model.
-- Normal runs call YNAB with `last_knowledge_of_server` when saved state exists.
-- First-time runs use a bootstrap date supplied through `--bootstrap-since` or an interactive prompt.
-- Dry runs do not persist conversion or `server_knowledge` updates. They do persist `api_request_times` so the rolling-hour counter stays accurate.
-- Successful apply runs persist refreshed `server_knowledge` and `api_request_times`.
-- If writes were performed, YMCA performs a follow-up delta fetch and saves the post-write `server_knowledge`.
+- For each account, YMCA sends its `account_server_knowledge` value as `last_knowledge_of_server` if present, otherwise the plan's `server_knowledge`. If both are absent, that account needs a bootstrap date. The CLI shows each alias's starting point when they differ.
+- Dry runs save only `api_request_times`. Applying saves checkpoints, sentinel IDs and API usage, even on runs with no remote writes.
+- A partial apply leaves the shared checkpoint unchanged and records progress for each selected alias. This keeps pending changes in omitted accounts visible and avoids applying a deleted row's balance reversal twice. The same rule applies to filtered bootstraps and rebuilds.
+- An apply covering every enabled account refreshes the shared checkpoint to the latest observed value. Each account retains its own checkpoint if it differs. Matching overrides are removed. Repeating the same alias selects it only once.
+- After writes, YMCA requests a delta for each selected account from its own preview snapshot. If that delta includes a deletion or an unrelated transaction, YMCA keeps that account's preview checkpoint so the next sync can process the change. Otherwise it saves the post-write value. The preview does not lock transactions against simultaneous edits.
 - **Every transactions fetch carries an explicit `since_date`.** YNAB's transactions endpoints silently window results to roughly the trailing 12 months when `since_date` is omitted — even when `last_knowledge_of_server` is supplied. When no user-facing date applies (delta runs, rebuild full scans, the post-write knowledge refresh), YMCA sends the fixed floor `FULL_HISTORY_SINCE_DATE` (`2000-01-01`) to disable the window; a `--bootstrap-since` date always wins when provided. Without the floor, rebuild would drop rows older than the window and delta runs would never surface edits to old rows (edge case E32 in `docs/edge-cases.md`).
 
 ## 7. Conversion Semantics
@@ -240,7 +243,8 @@ Example:
 
 - transfer transactions are converted
 - transfer memo amounts use a literal `+/-` prefix
-- account-by-account fetching prevents both sides of a transfer pair from being converted twice in the same run
+- when both sides appear, YMCA converts the pair once
+- when `--account` leaves a tracked account out, the shared memo preserves that account's previous counted state. A newly converted nonzero transfer can have just one counted side even if both sides have cleared
 
 ## 8. Memo Format
 
@@ -421,20 +425,20 @@ The classifier is driven by a memo-ledger rule. Every FX-converted row carries a
 |---------------|---------------------|---------|------|
 | False | False | — | stay as-is (migrate legacy to the bracket implied by the pair state when touched) |
 | False | True  | **add** source amount | flip to the bracket that marks this side counted |
-| True  | False | **subtract** same source amount | flip to the bracket that marks this side uncounted |
+| True  | False | **subtract** same source amount | flip active rows to uncounted. Deleted rows retain their old marker |
 | True  | True  | — | — |
 
 Concretely, for every tracked account on a normal (non-rebuild) `ymca sync` run:
 
-1. Fetch the delta using saved `server_knowledge` (unchanged from the existing flow).
-2. **Locate the prior sentinel.** If `state.yaml` has a `sentinel_ids` entry for this account, fetch that transaction directly via `get_transaction_detail` and use it as the prior state. If the lookup comes back deleted, with a different payee, or 404, treat the sentinel as missing and fall through to the next step. The direct lookup is necessary because the delta only surfaces the sentinel on the run that last touched it — on quieter subsequent runs the delta is empty and a scan-only detection would miss it and try to create a second one.
+1. Fetch the account's delta or bootstrap window (§6).
+2. **Locate the prior sentinel.** Use the active sentinel in the fetched rows. If a limited fetch omitted it, try the saved transaction ID. Reject a missing, deleted, renamed or wrong-account row. When there is no usable ID, search this account's history from `FULL_HISTORY_SINCE_DATE` with no knowledge filter. Skip that extra request if the original fetch already covered all history. Only the active sentinel from this search contributes to the prior balance. Other rows and the search's checkpoint stay outside the sync.
 3. For each returned transaction:
    - **Sentinel transaction** (payee matches `[YMCA] Tracked Balance`): skip.
    - **Split transaction**: skip (already skipped from the FX path).
    - **Unmarked, not deleted**: goes through the normal FX conversion path. The marker written at convert time is the bracket that matches the current counted state: non-transfers use `[FX+]` when `should_be_counted` is true and `[FX]` otherwise; tracked transfers may instead use `[FX→]` or `[FX←]` when only one side is currently counted. Balance contribution is the YNAB `amount_milliunits` (still in source currency at this point) when `should_be_counted` is true, zero otherwise.
    - **Marked (current or legacy)**: apply the 2×2 above. The memo flip happens as a batched `update_transactions` call right before the sentinel upsert. Exception: if the row is a transfer with split categories and the memo would need to change, YMCA aborts the run and tells the user to edit the memo manually in the YNAB web UI because the API update endpoint does not support that workflow.
 4. Run the tolerance check (§12.6). Emit a warning if drift exceeds the threshold; do not block the run.
-5. Upsert the sentinel transaction only when its stored balance/shape differs from the desired state. First enablement creates the sentinel via `create_transaction` and records the resulting id into `state.yaml`; subsequent runs update it via `update_transaction` using the id from step 2. Quiet deltas with no balance change leave the sentinel untouched.
+5. Create a sentinel only if step 2 found none. Update an existing sentinel if its memo or amount needs correction. Applying always saves the ID in `state.yaml`, including when another device created the sentinel and no write was needed.
 
 Because the counted state is recorded in the memo itself, the engine correctly handles every status transition the user can make through the YNAB UI: `uncleared → cleared`, `cleared → uncleared`, `cleared → reconciled` (no double-count), `cleared → deleted`, `cleared → uncleared → cleared` (net zero). For transfer pairs on tracked accounts, partial-clear states stay stable because the shared memo can move between `[FX→]`, `[FX←]`, `[FX+]`, and `[FX]` as each side clears or unclears. There is exactly one class of user action the engine cannot absorb: see §12.8.
 
@@ -450,7 +454,7 @@ Because the counted state is recorded in the memo itself, the engine correctly h
 - The sentinel is upserted with the newly computed balance.
 - `--rebuild-balance` is mutually exclusive with `--bootstrap-since`.
 - `--rebuild-balance` requires at least one tracked account in scope after the `--account` filter; otherwise the command errors out before contacting YNAB.
-- After a successful apply, `server_knowledge` is still refreshed so later delta-mode runs remain correct.
+- After a successful apply, the same checkpoint rules as in §6 apply.
 
 ### 12.6 Tolerance Check
 
@@ -489,7 +493,7 @@ The memo-ledger model from §12.4 handles every user-driven **status change** on
   2. **Amount edit + memo wipe** (user clears the FX marker): the next sync sees an unmarked cleared row, re-FX-converts it, AND adds its **base-currency** amount into the tracked balance as if it were a source-currency amount. Double-counts plus silently rewrites the YNAB amount.
   3. **Amount edit + selective memo edit**: every hand-edit either keeps the `[FX+]` marker (no-op → drift) or flips it back to `[FX]` (double-count on the next sync).
 
-**Recommended workflow** when a cleared row needs to change: delete the old transaction in YNAB and enter a fresh one. The delete surfaces in the next delta as `[FX+]` + cleared + deleted → **subtract** and flip to `[FX]`; the new entry surfaces as unmarked + cleared → **add** and FX-convert with a fresh `[FX+]` marker. Net effect: `−old + new` with no drift and no manual intervention.
+When a cleared row needs to change, delete the old transaction in YNAB and enter a fresh one. The next delta subtracts the old contribution once. The deleted memo cannot be changed. The new entry adds its contribution and receives a fresh `[FX+]` marker.
 
 - **Rewriting the memo on a transfer transaction with split categories.** YMCA can still read an existing FX marker on that row, but if delta/rebuild tracking would need to flip the marker bracket, the YNAB API cannot reliably save the update. In that case the run aborts before writing anything and prints the exact memo text that should be entered manually in the YNAB web UI. After saving that memo in the web UI, rerun `ymca sync`.
 

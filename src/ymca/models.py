@@ -67,11 +67,10 @@ class PlanState:
     sentinel_ids: Mapping[str, str] = field(default_factory=dict)
     """Tracked-balance sentinel transaction ids keyed by account alias.
 
-    Persisting these lets ``ymca sync`` look the sentinel up directly with
-    ``get_transaction_detail`` on every run, which is necessary because the
-    delta sync only returns transactions that changed since the last saved
-    ``server_knowledge`` -- and the sentinel only changes when WE update it.
+    These save a history scan when an unchanged sentinel is absent from the delta.
     """
+    account_server_knowledge: Mapping[str, int] = field(default_factory=dict)
+    """Account checkpoints that differ from the last plan-wide sync."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +308,10 @@ class PreparedConversion:
     skipped: tuple[SkippedTransaction, ...]
     tracking: tuple[PreparedTrackingUpdate, ...] = ()
     rebuild_balance: bool = False
+    account_sync_requests: Mapping[str, SyncRequest] = field(default_factory=dict)
+    """Requests by alias when accounts have different starting points."""
+    fetched_account_knowledge: Mapping[str, int] = field(default_factory=dict)
+    """Checkpoint returned by each account read, before any writes."""
 
 
 @dataclass(frozen=True, slots=True)

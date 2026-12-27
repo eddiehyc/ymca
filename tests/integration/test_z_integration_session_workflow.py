@@ -7,14 +7,15 @@ uses a **single** ordered scenario to limit YNAB traffic (200 req/hour cap):
    uncleared vs cleared FX entry on a **tracked** HKD account, zero HKD, GBP.
 2. ``build_prepared_conversion`` (bootstrap) — assert expected updates/skips.
 3. ``execute_conversion`` — assert amounts, ``[FX]`` vs ``[FX+]``, sentinel.
-4. Mark the uncleared HKD row cleared via the API; delta sync — assert
-   ``[FX+]`` and sentinel includes both counted rows.
-5. If ``HKD Integration 2`` exists: enable tracking on both HKD accounts,
+4. Add pending HKD and GBP rows. Confirm a filtered HKD preview on a device
+   missing the sentinel id. The subsequent full delta must still convert GBP.
+5. Mark the uncleared HKD row cleared via the API. Assert ``[FX+]`` and that
+   the original sentinel includes both counted rows.
+6. Soft-delete a counted anchor row. Assert the delta reverses its balance.
+7. Hand-edit the sentinel memo. Assert ``--rebuild-balance`` corrects it.
+8. If ``HKD Integration 2`` exists: enable tracking on both HKD accounts,
    create a transfer (one leg cleared, one uncleared), sync twice — assert
    ``[FX→]`` then ``[FX+]`` and per-account sentinels.
-6. Soft-delete a counted anchor row; bootstrap sync from empty state — assert
-   sentinel reflects the reversal.
-7. Hand-edit the sentinel memo; ``--rebuild-balance`` — assert correction.
 
 Set ``YNAB_INTEGRATION_LEAVE_DIRTY=1`` to skip session teardown so the plan
 stays visible in the YNAB UI (next run still wipes at session start).
@@ -25,17 +26,24 @@ stays visible in the YNAB UI (next run still wipes at session start).
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
+from dataclasses import replace
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from ymca import cli
 from ymca.conversion import build_prepared_conversion, execute_conversion
 from ymca.memo import SENTINEL_PAYEE_NAME, build_fx_marker
-from ymca.models import TransactionUpdateRequest
+from ymca.models import AppConfig, AppState, PlanConfig, SecretsConfig, TransactionUpdateRequest
+from ymca.state import load_state, save_state
 
 from .conftest import IntegrationEnvironment
 from .helpers import (
+    CountingYnabClient,
     apply_account_tracking,
     build_new_transaction,
     build_plan_config,
@@ -96,11 +104,61 @@ def _find_transfer_legs(
     )
 
 
+def _confirm_hkd_on_second_device(
+    *,
+    gateway: CountingYnabClient,
+    plan: PlanConfig,
+    state: AppState,
+    state_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    clear_during_preview: TransactionUpdateRequest,
+) -> AppState:
+    # This device has a current checkpoint but no local id for the unchanged sentinel.
+    prior = state.plans[plan.alias]
+    assert prior.server_knowledge is not None
+    assert prior.plan_id is not None
+    gateway_plan_id = prior.plan_id
+    save_state(state_path, replace(state, plans={plan.alias: replace(prior, sentinel_ids={})}))
+    config = AppConfig(version=1, plan=plan, secrets=SecretsConfig(api_key_file=None))
+
+    def confirm(prompt: str) -> str:
+        preview = capsys.readouterr().out
+        assert "Mode: DRY RUN" in preview
+        assert "Prepared updates: 1" in preview
+        # Simulate a change on another device while the user considers the preview.
+        gateway.update_transaction(gateway_plan_id, clear_during_preview)
+        return "yes"
+
+    # Keep all live calls on the session's plan-guarded, budgeted client.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("YMCA_STATE_PATH", str(state_path))
+        mp.setattr(cli, "load_config", lambda path: config)
+        mp.setattr(cli, "load_api_key", lambda **kwargs: "unused")
+        mp.setattr(cli, "YnabClient", lambda key: nullcontext(gateway))
+        mp.setattr("sys.stdin.isatty", lambda: True)
+        mp.setattr("sys.stdout.isatty", lambda: True)
+        mp.setattr("builtins.input", confirm)
+        with patch.object(gateway, "list_plans", wraps=gateway.list_plans) as list_plans:
+            assert cli.main(["sync", "--account", "hkd_main"]) == 0
+            list_plans.assert_called_once()
+
+    result = capsys.readouterr().out
+    assert "Writes applied: 1" in result
+    assert "Sentinel writes:" not in result
+    saved = load_state(state_path)
+    assert saved.plans[plan.alias].server_knowledge == prior.server_knowledge
+    assert saved.plans[plan.alias].sentinel_ids == prior.sentinel_ids
+    return saved
+
+
 @pytest.mark.integration
-def test_integration_session_all_workflows(integration_env: IntegrationEnvironment) -> None:
+def test_integration_session_all_workflows(
+    integration_env: IntegrationEnvironment, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     account_plan = resolve_integration_accounts(integration_env.accounts)
+    # Query only the two accounts involved in each phase to conserve the API budget.
     plan_config = apply_account_tracking(
-        build_plan_config(integration_env.plan.name, account_plan),
+        build_plan_config(integration_env.plan.name, replace(account_plan, hkd_secondary=None)),
         {"hkd_main"},
     )
     gateway = integration_env.gateway
@@ -258,14 +316,32 @@ def test_integration_session_all_workflows(integration_env: IntegrationEnvironme
     sentinels = _find_sentinel(raw_after_first, hkd_id)
     assert len(sentinels) == 1
     sentinel_id = str(sentinels[0].id)
+    assert outcome_first.new_state.plans[plan_config.alias].sentinel_ids["hkd_main"] == sentinel_id
     assert int(sentinels[0].amount) == 0
     assert "-5.00 HKD [YMCA-BAL]" in (sentinels[0].memo or "")
 
-    # --- uncleared → cleared (delta) ---
-    row_uc = _one_raw_by_payee(raw_after_first, payee_uc)
-    gateway.update_transaction(
+    # The HKD conversion is uncleared, so adopting the sentinel requires no remote write.
+    pending_gbp = "IT pending GBP"
+    gateway.create_transactions(
         plan_id,
-        TransactionUpdateRequest(
+        [
+            build_new_transaction(
+                account_id=account_id,
+                date_=today,
+                amount_milliunits=-7800,
+                memo=None,
+                payee_name=payee,
+            )
+            for account_id, payee in ((hkd_id, "IT pending HKD"), (gbp_id, pending_gbp))
+        ],
+    )
+    state_after_filter = _confirm_hkd_on_second_device(
+        gateway=gateway,
+        plan=plan_config,
+        state=outcome_first.new_state,
+        state_path=tmp_path / "state.yaml",
+        capsys=capsys,
+        clear_during_preview=TransactionUpdateRequest(
             transaction_id=str(row_uc.id),
             amount_milliunits=int(row_uc.amount),
             memo=row_uc.memo or "",
@@ -275,25 +351,28 @@ def test_integration_session_all_workflows(integration_env: IntegrationEnvironme
 
     prepared_delta = build_prepared_conversion(
         plan=plan_config,
-        state=outcome_first.new_state,
+        state=state_after_filter,
         gateway=gateway,
         selected_account_aliases=(),
         bootstrap_since=None,
         prompt_for_start_date=_prompt_never_called,
     )
+    assert [update.account_alias for update in prepared_delta.updates] == ["gbp_main"]
     outcome_delta = execute_conversion(
         prepared=prepared_delta,
-        state=outcome_first.new_state,
+        state=state_after_filter,
         gateway=gateway,
         apply_updates=True,
     )
     assert outcome_delta.applied is True
 
     raw_after_delta = gateway.list_plan_transactions_raw(plan_id)
+    assert "[FX] -7.8 GBP" in (_one_raw_by_payee(raw_after_delta, pending_gbp).memo or "")
     row_uc2 = _one_raw_by_payee(raw_after_delta, payee_uc)
     assert "[FX+] -12.34 HKD (rate: 7.8 HKD/USD)" in (row_uc2.memo or "")
     sentinels2 = _find_sentinel(raw_after_delta, hkd_id)
     assert len(sentinels2) == 1
+    assert str(sentinels2[0].id) == sentinel_id
     assert "-17.34 HKD [YMCA-BAL]" in (sentinels2[0].memo or "")
 
     # --- soft-delete a counted row; delta sync sees the tombstone (E23) ---
@@ -333,7 +412,7 @@ def test_integration_session_all_workflows(integration_env: IntegrationEnvironme
     )
     prepared_rebuild = build_prepared_conversion(
         plan=plan_config,
-        state=empty_app_state(),
+        state=outcome_del.new_state,
         gateway=gateway,
         selected_account_aliases=("hkd_main",),
         bootstrap_since=None,
@@ -343,7 +422,7 @@ def test_integration_session_all_workflows(integration_env: IntegrationEnvironme
     assert prepared_rebuild.rebuild_balance is True
     out_rebuild = execute_conversion(
         prepared=prepared_rebuild,
-        state=empty_app_state(),
+        state=outcome_del.new_state,
         gateway=gateway,
         apply_updates=True,
     )
@@ -355,9 +434,14 @@ def test_integration_session_all_workflows(integration_env: IntegrationEnvironme
 
     # --- transfer + partial clear (E2 pairing + directional markers), last ---
     if account_plan.hkd_secondary is not None:
-        plan_both_tracked = apply_account_tracking(
-            build_plan_config(integration_env.plan.name, account_plan),
-            {"hkd_main", "hkd_secondary"},
+        all_accounts = build_plan_config(integration_env.plan.name, account_plan)
+        plan_both_tracked = replace(
+            all_accounts,
+            accounts=tuple(
+                replace(account, track_local_balance=True)
+                for account in all_accounts.accounts
+                if account.currency == "HKD"
+            ),
         )
         transfer_payee_id = gateway.get_transfer_payee_id(plan_id, account_plan.hkd_secondary.id)
         sec_id = account_plan.hkd_secondary.id
@@ -430,7 +514,7 @@ def test_integration_session_all_workflows(integration_env: IntegrationEnvironme
                 plan=plan_both_tracked,
                 state=outcome_xfer1.new_state,
                 gateway=gateway,
-                selected_account_aliases=(),
+                selected_account_aliases=("hkd_secondary",),
                 bootstrap_since=None,
                 prompt_for_start_date=_prompt_never_called,
             )

@@ -44,6 +44,17 @@ def load_state(path: Path) -> AppState:
         if server_knowledge is not None:
             server_knowledge = _parse_int(server_knowledge, f"plans.{alias_text}.server_knowledge")
 
+        knowledge_path = f"plans.{alias_text}.account_server_knowledge"
+        knowledge_map = _require_mapping(
+            plan_map.get("account_server_knowledge", {}), knowledge_path
+        )
+        account_server_knowledge = {
+            _parse_non_empty_string(account_alias, f"{knowledge_path}.<alias>"): _parse_int(
+                knowledge, f"{knowledge_path}.{account_alias}"
+            )
+            for account_alias, knowledge in knowledge_map.items()
+        }
+
         raw_sentinel_ids = plan_map.get("sentinel_ids") or {}
         sentinel_ids_map = _require_mapping(raw_sentinel_ids, f"plans.{alias_text}.sentinel_ids")
         sentinel_ids = {
@@ -60,6 +71,7 @@ def load_state(path: Path) -> AppState:
             account_ids=account_ids,
             server_knowledge=server_knowledge,
             sentinel_ids=sentinel_ids,
+            account_server_knowledge=account_server_knowledge,
         )
 
     return AppState(
@@ -117,6 +129,8 @@ def _plan_payload(plan_state: PlanState) -> dict[str, Any]:
     # keep the same on-disk shape they had before the feature shipped.
     if plan_state.sentinel_ids:
         payload["sentinel_ids"] = dict(plan_state.sentinel_ids)
+    if plan_state.account_server_knowledge:
+        payload["account_server_knowledge"] = dict(plan_state.account_server_knowledge)
     return payload
 
 
@@ -132,6 +146,7 @@ def upsert_plan_state(
     account_ids: Mapping[str, str],
     server_knowledge: int | None,
     sentinel_ids: Mapping[str, str] | None = None,
+    account_server_knowledge: Mapping[str, int] | None = None,
 ) -> AppState:
     plans = dict(state.plans)
     existing = plans.get(alias)
@@ -141,11 +156,14 @@ def upsert_plan_state(
         )
     else:
         merged_sentinel_ids = dict(sentinel_ids)
+    if account_server_knowledge is None:
+        account_server_knowledge = existing.account_server_knowledge if existing else {}
     plans[alias] = PlanState(
         plan_id=plan_id,
         account_ids=dict(account_ids),
         server_knowledge=server_knowledge,
         sentinel_ids=merged_sentinel_ids,
+        account_server_knowledge=dict(account_server_knowledge),
     )
     return AppState(
         version=STATE_VERSION,

@@ -11,7 +11,7 @@ from .config import load_config, write_config_template
 from .conversion import build_prepared_conversion, execute_conversion, resolve_bindings
 from .errors import UserInputError, YmcaError
 from .memo import format_balance_milliunits, format_milliunits
-from .models import AmbiguousTransfer, AppState
+from .models import AmbiguousTransfer, AppState, ConversionOutcome, PreparedConversion, SyncRequest
 from .paths import default_config_path, default_state_path
 from .secrets import load_api_key
 from .state import load_state, merge_api_request_times, save_state
@@ -103,6 +103,10 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser = subparsers.add_parser(
         "sync",
         help="Sync YNAB: convert foreign-currency transactions to the base currency.",
+        description=(
+            "Preview sync changes and ask whether to apply them on an interactive terminal. "
+            "With redirected input or output, sync stays a dry run unless you pass --apply."
+        ),
     )
     sync_parser.add_argument(
         "--account",
@@ -115,7 +119,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sync_parser.add_argument(
         "--apply",
         action="store_true",
-        help="Write converted amounts and FX memos back to YNAB.",
+        help="Apply sync changes without asking for confirmation.",
     )
     mode_group = sync_parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -240,6 +244,11 @@ def _handle_sync(
             rebuild_balance=rebuild_balance,
             prompt_for_transfer_direction=prompt_for_transfer,
         )
+        previewed = not apply_updates and sys.stdin.isatty() and sys.stdout.isatty()
+        if previewed:
+            _print_prepared_conversion(prepared, applied=False)
+            apply_updates = _confirm_apply()
+
         outcome = execute_conversion(
             prepared=prepared,
             state=state,
@@ -248,16 +257,29 @@ def _handle_sync(
         )
         request_times = _gateway_request_times(gateway)
 
-    persisted_state = outcome.new_state if apply_updates else state
     rolling_hour = _persist_api_usage(
         state_path,
         request_times,
-        base_state=persisted_state,
+        base_state=outcome.new_state if outcome.applied else None,
     )
 
-    _print_conversion_summary(outcome)
+    _print_conversion_summary(outcome, previewed=previewed)
     _print_api_request_count(this_run=len(request_times), rolling_hour=rolling_hour)
     return 0
+
+
+def _confirm_apply() -> bool:
+    while True:
+        try:
+            answer = input("Apply these changes and save sync state? [y/N] ").strip().lower()
+        except EOFError:
+            print()
+            return False
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"", "n", "no"}:
+            return False
+        print("Please enter 'y' or 'n'.", file=sys.stderr)
 
 
 def _build_transfer_direction_prompt(*, apply_updates: bool) -> TransferDirectionPrompt:
@@ -383,23 +405,24 @@ def _print_table(
         print(rendered)
 
 
-def _print_conversion_summary(outcome: object) -> None:
-    from .models import ConversionOutcome
+def _describe_sync(request: SyncRequest) -> str:
+    if request.since_date is not None:
+        return f"bootstrap from {request.since_date.isoformat()}"
+    if request.last_knowledge_of_server is not None:
+        return f"last_knowledge_of_server={request.last_knowledge_of_server}"
+    return "full scan (no since_date, no server_knowledge)"
 
-    if not isinstance(outcome, ConversionOutcome):
-        raise RuntimeError("Unexpected conversion result.")
 
-    prepared = outcome.prepared
-    mode = "APPLY" if outcome.applied else "DRY RUN"
+def _print_prepared_conversion(prepared: PreparedConversion, *, applied: bool) -> None:
+    mode = "APPLY" if applied else "DRY RUN"
     print(f"Mode: {mode}")
     if prepared.rebuild_balance:
         print("Balance mode: REBUILD (full scan)")
-    if prepared.sync_request.used_bootstrap and prepared.sync_request.since_date is not None:
-        print(f"Sync: bootstrap from {prepared.sync_request.since_date.isoformat()}")
-    elif prepared.sync_request.last_knowledge_of_server is not None:
-        print(f"Sync: last_knowledge_of_server={prepared.sync_request.last_knowledge_of_server}")
-    elif prepared.rebuild_balance:
-        print("Sync: full scan (no since_date, no server_knowledge)")
+    if prepared.account_sync_requests:
+        for alias, request in prepared.account_sync_requests.items():
+            print(f"Sync ({alias}): {_describe_sync(request)}")
+    else:
+        print(f"Sync: {_describe_sync(prepared.sync_request)}")
     print(f"Fetched transactions: {prepared.fetched_transactions}")
     print(f"Prepared updates: {len(prepared.updates)}")
     print(f"Skipped transactions: {len(prepared.skipped)}")
@@ -444,6 +467,9 @@ def _print_conversion_summary(outcome: object) -> None:
     if prepared.tracking:
         print("")
         print("Local currency tracking:")
+        memo_updates = sum(len(entry.memo_flips) for entry in prepared.tracking)
+        if memo_updates:
+            print(f"Tracking memo updates: {memo_updates}")
         tracking_rows: list[tuple[str, str, str, str, str, str, str, str]] = []
         drift_warnings: list[str] = []
         ambiguous_rows: list[tuple[str, str, str, str]] = []
@@ -514,7 +540,16 @@ def _print_conversion_summary(outcome: object) -> None:
         for warning in drift_warnings:
             print(warning)
 
+
+def _print_conversion_summary(outcome: object, *, previewed: bool = False) -> None:
+    if not isinstance(outcome, ConversionOutcome):
+        raise RuntimeError("Unexpected conversion result.")
+
+    if not previewed:
+        _print_prepared_conversion(outcome.prepared, applied=outcome.applied)
     if outcome.applied:
+        if previewed:
+            print("Mode: APPLY")
         print(f"Writes applied: {outcome.writes_performed}")
         if outcome.sentinel_writes:
             created_text = (
@@ -525,13 +560,20 @@ def _print_conversion_summary(outcome: object) -> None:
             print(f"Sentinel writes: {outcome.sentinel_writes}{created_text}")
         if outcome.saved_server_knowledge is not None:
             print(f"Saved server knowledge: {outcome.saved_server_knowledge}")
+        else:
+            print("Saved progress for selected accounts. Plan checkpoint unchanged.")
 
 
 def _prompt_for_start_date() -> date:
     while True:
-        raw_value = input(
-            "No saved server knowledge. Enter bootstrap start date (YYYY-MM-DD): "
-        ).strip()
+        try:
+            raw_value = input(
+                "Missing sync checkpoint. Enter bootstrap start date (YYYY-MM-DD): "
+            ).strip()
+        except EOFError as exc:
+            raise UserInputError(
+                "A selected account needs a start date. Pass --bootstrap-since YYYY-MM-DD."
+            ) from exc
         try:
             return date.fromisoformat(raw_value)
         except ValueError:

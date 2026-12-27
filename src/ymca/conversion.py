@@ -7,7 +7,7 @@ from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol
 
-from .balance import TransferDirectionPrompt, build_tracking_update
+from .balance import TransferDirectionPrompt, build_tracking_update, find_existing_sentinel
 from .errors import ApiError, ConfigError, UnsupportedOperationError, UserInputError
 from .memo import (
     append_fx_marker,
@@ -16,6 +16,7 @@ from .memo import (
     has_fx_marker,
     has_legacy_fx_marker,
     is_sentinel_payee,
+    marker_counts_transaction,
     parse_sentinel_memo,
 )
 from .models import (
@@ -157,61 +158,31 @@ def build_prepared_conversion(
             "track_local_balance: true."
         )
     bindings = resolve_bindings(plan, gateway)
-    account_sync_requests: Mapping[str, SyncRequest] | None = None
-    if rebuild_balance:
-        full_scan_request = SyncRequest(
-            last_knowledge_of_server=None,
-            since_date=None,
-            used_bootstrap=True,
-        )
-        if any(not account.track_local_balance for account in selected_accounts):
-            normal_sync_request = _build_sync_request(
-                plan_state_for(state, plan.alias),
-                bootstrap_since=bootstrap_since,
-                prompt_for_start_date=prompt_for_start_date,
-            )
-            sync_request = normal_sync_request
-            account_sync_requests = {
-                account.alias: (
-                    full_scan_request
-                    if account.track_local_balance
-                    else normal_sync_request
-                )
-                for account in selected_accounts
-            }
-        else:
-            sync_request = full_scan_request
-    else:
-        sync_request = _build_sync_request(
-            plan_state_for(state, plan.alias),
-            bootstrap_since=bootstrap_since,
-            prompt_for_start_date=prompt_for_start_date,
-        )
-    queried_account_ids = tuple(
-        bindings.account_ids[account.alias] for account in selected_accounts
+    prior_plan_state = plan_state_for(state, plan.alias)
+    account_sync_requests = _build_sync_requests(
+        selected_accounts,
+        prior_plan_state,
+        bootstrap_since=bootstrap_since,
+        prompt_for_start_date=prompt_for_start_date,
+        rebuild_balance=rebuild_balance,
     )
-    (
-        fetched_items,
-        fetched_transactions,
-        fetched_server_knowledge,
-    ) = _fetch_transactions_for_accounts(
+    fetched_items, fetched_knowledge = _fetch_transactions_for_accounts(
         bindings=bindings,
         selected_accounts=selected_accounts,
         gateway=gateway,
-        sync_request=sync_request,
         account_sync_requests=account_sync_requests,
     )
     fetched_items = _attach_transfer_pair_counted_state(
         plan=plan,
         bindings=bindings,
         gateway=gateway,
+        selected_accounts=selected_accounts,
         items=fetched_items,
     )
 
     updates: list[PreparedUpdate] = []
     skipped: list[SkippedTransaction] = []
     candidate_items: list[tuple[AccountConfig, RemoteTransaction]] = []
-    prior_plan_state = plan_state_for(state, plan.alias)
     saved_sentinel_ids: Mapping[str, str] = (
         dict(prior_plan_state.sentinel_ids) if prior_plan_state is not None else {}
     )
@@ -318,15 +289,21 @@ def build_prepared_conversion(
         prompt_for_transfer_direction=prompt_for_transfer_direction,
         gateway=gateway,
         saved_sentinel_ids=saved_sentinel_ids,
+        account_sync_requests=account_sync_requests,
         pending_conversion_deltas=pending_conversion_deltas,
     )
 
+    sync_request = next(iter(account_sync_requests.values()))
     return PreparedConversion(
         bindings=bindings,
         sync_request=sync_request,
-        queried_account_ids=queried_account_ids,
-        fetched_transactions=fetched_transactions,
-        fetched_server_knowledge=fetched_server_knowledge,
+        account_sync_requests=(
+            account_sync_requests if len(set(account_sync_requests.values())) > 1 else {}
+        ),
+        queried_account_ids=tuple(bindings.account_ids[alias] for alias in account_sync_requests),
+        fetched_transactions=len(fetched_items),
+        fetched_server_knowledge=max(fetched_knowledge.values()),
+        fetched_account_knowledge=fetched_knowledge,
         updates=tuple(updates),
         skipped=tuple(skipped),
         tracking=tracking,
@@ -353,35 +330,47 @@ def execute_conversion(
     for requests in _group_update_requests_by_account(prepared.updates).values():
         gateway.update_transactions(prepared.bindings.plan_id, requests)
 
-    sentinel_writes, sentinels_created, written_sentinel_ids = _apply_tracking_writes(
+    sentinel_writes, sentinels_created, sentinel_ids = _apply_tracking_writes(
         gateway=gateway,
         plan_id=prepared.bindings.plan_id,
         tracking=prepared.tracking,
     )
 
-    saved_server_knowledge = prepared.fetched_server_knowledge
+    prior = plan_state_for(state, prepared.bindings.plan.alias)
+    checkpoints = {
+        alias: prepared.fetched_account_knowledge.get(alias, prepared.fetched_server_knowledge)
+        for alias, account_id in prepared.bindings.account_ids.items()
+        if account_id in prepared.queried_account_ids
+    }
     if prepared.updates or sentinel_writes:
-        saved_server_knowledge = _refresh_server_knowledge_for_accounts(
+        _refresh_server_knowledge_for_accounts(
             gateway=gateway,
-            plan_id=prepared.bindings.plan_id,
-            account_ids=prepared.queried_account_ids,
-            last_knowledge_of_server=prepared.fetched_server_knowledge,
+            prepared=prepared,
+            checkpoints=checkpoints,
+            sentinel_ids=sentinel_ids,
         )
 
-    # Merge the freshly-written sentinel ids on top of the ids we had saved
-    # for this plan, so untouched tracked accounts retain their stored id.
-    prior_plan_state = plan_state_for(state, prepared.bindings.plan.alias)
-    merged_sentinel_ids: dict[str, str] = (
-        dict(prior_plan_state.sentinel_ids) if prior_plan_state is not None else {}
-    )
-    merged_sentinel_ids.update(written_sentinel_ids)
+    # Only a sync covering all enabled accounts can move the shared checkpoint.
+    # Keep individual progress too: replaying a deleted [FX+] row would subtract
+    # it again because a deleted transaction's memo can no longer be flipped.
+    enabled = {account.alias for account in prepared.bindings.plan.accounts if account.enabled}
+    full_sync = enabled == checkpoints.keys()
+    saved_server_knowledge = max(checkpoints.values()) if full_sync else None
+    shared = saved_server_knowledge if full_sync else (prior.server_knowledge if prior else None)
+    overrides = dict(prior.account_server_knowledge) if prior else {}
+    overrides.update(checkpoints)
+    merged_sentinel_ids = dict(prior.sentinel_ids) if prior else {}
+    merged_sentinel_ids.update(sentinel_ids)
 
     next_state = upsert_plan_state(
         state,
         alias=prepared.bindings.plan.alias,
         plan_id=prepared.bindings.plan_id,
         account_ids=prepared.bindings.account_ids,
-        server_knowledge=saved_server_knowledge,
+        server_knowledge=shared,
+        account_server_knowledge={
+            alias: knowledge for alias, knowledge in overrides.items() if knowledge != shared
+        },
         sentinel_ids=merged_sentinel_ids,
     )
 
@@ -408,6 +397,7 @@ def _build_tracking_updates(
     prompt_for_transfer_direction: TransferDirectionPrompt | None,
     gateway: YnabGateway,
     saved_sentinel_ids: Mapping[str, str],
+    account_sync_requests: Mapping[str, SyncRequest],
     pending_conversion_deltas: Mapping[str, int],
 ) -> tuple[PreparedTrackingUpdate, ...]:
     tracked_accounts = [a for a in selected_accounts if a.track_local_balance]
@@ -428,18 +418,22 @@ def _build_tracking_updates(
             )
 
         transactions = list(grouped.get(account.alias, []))
-        saved_id = saved_sentinel_ids.get(account.alias)
-        if saved_id is not None and not any(t.id == saved_id for t in transactions):
-            # The sentinel only appears in the delta when WE just changed it.
-            # On a quiet run the delta is empty and scanning ``transactions``
-            # would miss a sentinel that already exists in YNAB. Fetch it
-            # directly so ``build_tracking_update`` can pick it up as the
-            # prior state.
-            fetched_sentinel = _fetch_saved_sentinel(
-                gateway=gateway, plan_id=bindings.plan_id, sentinel_id=saved_id
+        request = account_sync_requests[account.alias]
+        if find_existing_sentinel(transactions) is None and (
+            request.last_knowledge_of_server is not None
+            or (request.since_date is not None and request.since_date > FULL_HISTORY_SINCE_DATE)
+        ):
+            # Deltas and date-limited bootstraps can omit an unchanged sentinel.
+            # Never feed the rest of the discovery scan into conversion or tracking.
+            sentinel = _lookup_sentinel(
+                gateway=gateway,
+                plan_id=bindings.plan_id,
+                account_id=account_id,
+                saved_id=saved_sentinel_ids.get(account.alias),
+                transactions=transactions,
             )
-            if fetched_sentinel is not None:
-                transactions.append(fetched_sentinel)
+            if sentinel is not None:
+                transactions.append(sentinel)
 
         prepared.append(
             build_tracking_update(
@@ -495,15 +489,29 @@ def _accumulate_pending_conversion_delta(
         deltas[paired_alias] -= delta
 
 
+def _lookup_sentinel(
+    *,
+    gateway: YnabGateway,
+    plan_id: str,
+    account_id: str,
+    saved_id: str | None,
+    transactions: Sequence[RemoteTransaction],
+) -> RemoteTransaction | None:
+    if saved_id is not None and not any(t.id == saved_id for t in transactions):
+        saved = _fetch_saved_sentinel(gateway=gateway, plan_id=plan_id, sentinel_id=saved_id)
+        if saved is not None and saved.account_id == account_id:
+            return saved
+
+    # Another device may have created or replaced the sentinel before our checkpoint.
+    history = gateway.list_transactions_by_account(
+        plan_id, account_id, since_date=FULL_HISTORY_SINCE_DATE
+    )
+    return find_existing_sentinel(history.transactions)
+
+
 def _fetch_saved_sentinel(
     *, gateway: YnabGateway, plan_id: str, sentinel_id: str
 ) -> RemoteTransaction | None:
-    """Fetch a previously-known sentinel transaction by id.
-
-    Returns ``None`` when the sentinel has been deleted, re-tagged with a
-    different payee, or otherwise can no longer be found. In that case
-    ``build_tracking_update`` falls through to creating a fresh sentinel.
-    """
     try:
         detail = gateway.get_transaction_detail(plan_id, sentinel_id)
     except ApiError as exc:
@@ -581,6 +589,8 @@ def _apply_tracking_writes(
             gateway.update_transaction(plan_id, entry.update_sentinel)
             new_ids[entry.account_alias] = entry.update_sentinel.transaction_id
             total_writes += 1
+        elif entry.prior_sentinel is not None:
+            new_ids[entry.account_alias] = entry.prior_sentinel.id
     return total_writes, created, new_ids
 
 
@@ -600,35 +610,39 @@ def _select_accounts(
         missing_text = ", ".join(sorted(missing))
         raise UserInputError(f"Unknown or disabled account alias: {missing_text}.")
 
-    return tuple(configured_accounts[alias] for alias in selected_account_aliases)
+    return tuple(configured_accounts[alias] for alias in dict.fromkeys(selected_account_aliases))
 
 
-def _build_sync_request(
+def _build_sync_requests(
+    accounts: Sequence[AccountConfig],
     plan_state: PlanState | None,
     *,
     bootstrap_since: date | None,
     prompt_for_start_date: Callable[[], date],
-) -> SyncRequest:
-    if bootstrap_since is not None:
-        return SyncRequest(
-            last_knowledge_of_server=None,
-            since_date=bootstrap_since,
-            used_bootstrap=True,
-        )
+    rebuild_balance: bool,
+) -> dict[str, SyncRequest]:
+    requests: dict[str, SyncRequest] = {}
+    start_date = bootstrap_since
+    for account in accounts:
+        if rebuild_balance and account.track_local_balance:
+            requests[account.alias] = SyncRequest(
+                last_knowledge_of_server=None, since_date=None, used_bootstrap=True
+            )
+            continue
 
-    if plan_state is not None and plan_state.server_knowledge is not None:
-        return SyncRequest(
-            last_knowledge_of_server=plan_state.server_knowledge,
-            since_date=None,
-            used_bootstrap=False,
+        knowledge = None
+        if bootstrap_since is None and plan_state is not None:
+            knowledge = plan_state.account_server_knowledge.get(
+                account.alias, plan_state.server_knowledge
+            )
+        if knowledge is None and start_date is None:
+            start_date = prompt_for_start_date()
+        requests[account.alias] = SyncRequest(
+            last_knowledge_of_server=knowledge,
+            since_date=start_date if knowledge is None else None,
+            used_bootstrap=knowledge is None,
         )
-
-    since_date = bootstrap_since if bootstrap_since is not None else prompt_for_start_date()
-    return SyncRequest(
-        last_knowledge_of_server=None,
-        since_date=since_date,
-        used_bootstrap=True,
-    )
+    return requests
 
 
 def _summary_skip_reason(transaction: RemoteTransaction | RemoteTransactionDetail) -> str | None:
@@ -742,19 +756,12 @@ def _fetch_transactions_for_accounts(
     bindings: ResolvedBindings,
     selected_accounts: tuple[AccountConfig, ...],
     gateway: YnabGateway,
-    sync_request: SyncRequest,
-    account_sync_requests: Mapping[str, SyncRequest] | None = None,
-) -> tuple[list[tuple[AccountConfig, RemoteTransaction]], int, int]:
+    account_sync_requests: Mapping[str, SyncRequest],
+) -> tuple[list[tuple[AccountConfig, RemoteTransaction]], dict[str, int]]:
     fetched_items: list[tuple[AccountConfig, RemoteTransaction]] = []
-    fetched_transactions = 0
-    fetched_server_knowledge = sync_request.last_knowledge_of_server or 0
-
+    fetched_knowledge: dict[str, int] = {}
     for account in selected_accounts:
-        request = (
-            account_sync_requests.get(account.alias, sync_request)
-            if account_sync_requests is not None
-            else sync_request
-        )
+        request = account_sync_requests[account.alias]
         snapshot = gateway.list_transactions_by_account(
             bindings.plan_id,
             bindings.account_ids[account.alias],
@@ -765,13 +772,12 @@ def _fetch_transactions_for_accounts(
             ),
             last_knowledge_of_server=request.last_knowledge_of_server,
         )
-        fetched_transactions += len(snapshot.transactions)
-        fetched_server_knowledge = max(fetched_server_knowledge, snapshot.server_knowledge)
+        fetched_knowledge[account.alias] = snapshot.server_knowledge
         for transaction in snapshot.transactions:
             fetched_items.append((account, transaction))
 
     fetched_items.sort(key=lambda item: (item[1].date, item[1].id))
-    return fetched_items, fetched_transactions, fetched_server_knowledge
+    return fetched_items, fetched_knowledge
 
 
 def _group_update_requests_by_account(
@@ -853,20 +859,31 @@ def _transfer_preference_key(
 def _refresh_server_knowledge_for_accounts(
     *,
     gateway: YnabGateway,
-    plan_id: str,
-    account_ids: tuple[str, ...],
-    last_knowledge_of_server: int,
-) -> int:
-    refreshed_knowledge = last_knowledge_of_server
-    for account_id in account_ids:
+    prepared: PreparedConversion,
+    checkpoints: dict[str, int],
+    sentinel_ids: Mapping[str, str],
+) -> None:
+    written_ids = {update.transaction_id for update in prepared.updates}
+    for entry in prepared.tracking:
+        written_ids.update(flip.transaction_id for flip in entry.memo_flips)
+        if entry.create_sentinel is not None or entry.update_sentinel is not None:
+            written_ids.add(sentinel_ids[entry.account_alias])
+
+    for alias, knowledge in checkpoints.items():
         snapshot = gateway.list_transactions_by_account(
-            plan_id,
-            account_id,
+            prepared.bindings.plan_id,
+            prepared.bindings.account_ids[alias],
             since_date=FULL_HISTORY_SINCE_DATE,
-            last_knowledge_of_server=last_knowledge_of_server,
+            last_knowledge_of_server=knowledge,
         )
-        refreshed_knowledge = max(refreshed_knowledge, snapshot.server_knowledge)
-    return refreshed_knowledge
+        # An unrelated change may have arrived while the user reviewed the
+        # preview. Leave it in the next delta instead of acknowledging it unseen.
+        if all(
+            not row.deleted
+            and (row.id in written_ids or row.transfer_transaction_id in written_ids)
+            for row in snapshot.transactions
+        ):
+            checkpoints[alias] = snapshot.server_knowledge
 
 
 def _attach_transfer_pair_counted_state(
@@ -874,8 +891,10 @@ def _attach_transfer_pair_counted_state(
     plan: PlanConfig,
     bindings: ResolvedBindings,
     gateway: YnabGateway,
+    selected_accounts: Sequence[AccountConfig],
     items: list[tuple[AccountConfig, RemoteTransaction]],
 ) -> list[tuple[AccountConfig, RemoteTransaction]]:
+    selected_ids = {bindings.account_ids[account.alias] for account in selected_accounts}
     tracked_account_ids = {
         bindings.account_ids[account.alias]
         for account in plan.accounts
@@ -890,6 +909,7 @@ def _attach_transfer_pair_counted_state(
             plan_id=bindings.plan_id,
             transaction=transaction,
             tracked_account_ids=tracked_account_ids,
+            selected_ids=selected_ids,
             transactions_by_id=transactions_by_id,
             detail_cache=detail_cache,
         )
@@ -911,6 +931,7 @@ def _paired_transfer_counted_state(
     plan_id: str,
     transaction: RemoteTransaction,
     tracked_account_ids: set[str],
+    selected_ids: set[str],
     transactions_by_id: Mapping[str, RemoteTransaction],
     detail_cache: dict[str, RemoteTransactionDetail],
 ) -> bool | None:
@@ -920,6 +941,14 @@ def _paired_transfer_counted_state(
         return None
     if paired_account_id not in tracked_account_ids:
         return False
+    if paired_account_id not in selected_ids:
+        # The memo is shared, but this run won't update the other sentinel.
+        # Preserve that side's existing marker until it gets its own turn.
+        return marker_counts_transaction(
+            transaction.memo,
+            direction_sign=-1 if transaction.amount_milliunits > 0 else 1,
+            is_transfer=True,
+        )
 
     paired_transaction = transactions_by_id.get(paired_transaction_id)
     if paired_transaction is not None:

@@ -115,7 +115,7 @@ If the legacy-memo helper encounters a legacy marker whose currency has no confi
 
 ### E15. Bootstrap with no saved server knowledge
 
-When there is no `server_knowledge` for the plan and no `--bootstrap-since`, the CLI prompts the user for a start date.
+If selected accounts lack both an individual and a shared checkpoint, the CLI asks once for their bootstrap date. Accounts with a checkpoint continue from it. An explicit `--bootstrap-since` overrides all selected accounts' checkpoints for that run.
 
 - Unit: [`tests/unit/test_cli.py`](../tests/unit/test_cli.py) — `test_prompt_for_start_date_retries_until_valid_input`; [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_build_prepared_conversion_prompts_when_no_bootstrap_or_state`.
 - Integration: not exercised (the test plan always has server knowledge after the first seed).
@@ -172,7 +172,7 @@ The delta classifier compares the counted bit in the FX marker (`[FX+]` vs. `[FX
 |---------------|---------------------|---------|-----------|
 | False | False | — | migrate legacy → `[FX]` on first touch |
 | False | True  | add | flip to `[FX+]` |
-| True  | False | subtract | flip to `[FX]` |
+| True  | False | subtract | flip active rows to `[FX]`, leave deleted rows unchanged |
 | True  | True  | — | — |
 
 All user-visible status transitions reduce to one cell:
@@ -180,7 +180,7 @@ All user-visible status transitions reduce to one cell:
 - `uncleared → cleared/reconciled` on a `[FX]` row → add, flip to `[FX+]`.
 - `cleared → reconciled` on `[FX+]` → no-op (the fix for the former double-count bug).
 - `cleared → uncleared` on `[FX+]` → subtract, flip to `[FX]`.
-- `cleared → deleted` on `[FX+]` → subtract, flip to `[FX]`.
+- `cleared → deleted` on `[FX+]` → subtract once. YNAB leaves the deleted row's marker unchanged (see E35).
 - `uncleared → deleted` on `[FX]` → no-op.
 - `cleared → uncleared → cleared` (flip-flop): subtract then add ⇒ net zero.
 
@@ -204,16 +204,16 @@ Coverage:
 
 The marker records the source-currency amount at FX-conversion time. Any subsequent edit to the YNAB amount (alone, with the memo wiped, or alongside a hand-edited memo) cannot be reconciled automatically — see `docs/spec.md` §12.8 for the breakdown of the three sub-scenarios.
 
-**Recommended workflow**: delete the row in YNAB and enter a replacement. The delete path (`[FX+]` + cleared + deleted) subtracts the old contribution and flips the memo back to `[FX]`; the new entry adds with a fresh `[FX+]` marker. Net effect: `−old + new` with no drift and no manual state juggling.
+Delete the row in YNAB and enter a replacement. Sync subtracts the deleted row's contribution and adds the new entry with a fresh `[FX+]` marker.
 
 **Recovery from drift caused by prior hand-edits**: `ymca sync --rebuild-balance --apply`. Rebuild re-derives the balance from all active cleared FX-marked rows and re-normalizes every marker bracket to match its current cleared/deleted state.
 
 - Unit: (intentionally not exercised — the bad states are user-created; the model simply has no safe action to take).
 - Integration: (not a supported workflow).
 
-### E26. First-time tracking enablement — bootstrap sentinel from history
+### E26. First-time tracking on this device
 
-The first `ymca sync` after `track_local_balance: true` is added to an account creates the sentinel transaction by scanning the current delta and computing the initial balance. If the delta window does not cover historical transactions, users are expected to follow up with `ymca sync --rebuild-balance` to catch up.
+When tracking starts, YMCA looks for an existing sentinel before creating one (see E29). If none exists, it computes the initial balance from the transactions in scope. Run `ymca sync --rebuild-balance` to include older history.
 
 - Unit: [`tests/unit/test_balance.py`](../tests/unit/test_balance.py).
 - Integration: [`tests/integration/test_z_integration_session_workflow.py`](../tests/integration/test_z_integration_session_workflow.py) — asserts the sentinel appears on first apply run.
@@ -231,19 +231,23 @@ The sentinel is identified by exact payee-name match against `[YMCA] Tracked Bal
 
 - is never FX-converted,
 - is never counted towards the tracked balance,
-- is upserted (created on first enablement, updated thereafter) at the end of each sync run for every tracked account in scope,
-- carries a green `flag_color`, re-applied on every write so a hand-cleared flag in the YNAB UI gets restored automatically on the next run.
+- is created only when missing and updated when its memo or amount needs correction,
+- gets a green `flag_color` on each write.
 
-The sentinel's YNAB transaction id is persisted in `state.yaml` under `plans.<alias>.sentinel_ids.<account_alias>` so that quiet delta runs (where `server_knowledge` already advanced past the last sentinel write, and the delta therefore returns nothing) can still find and update the existing sentinel via `get_transaction_detail`. Without this direct lookup, a scan-only strategy would miss the sentinel on the next `ymca sync` after a successful apply and create a duplicate.
+Applying saves the ID under `plans.<alias>.sentinel_ids.<account_alias>` even when the sentinel needs no write. A quiet delta can then fetch it by ID.
 
-### E29. Sentinel deleted or re-tagged by user
+### E29. Missing or stale sentinel ID on this device
 
-If the saved `sentinel_id` points at a transaction that YNAB reports as `deleted=true`, or whose payee has been renamed off `[YMCA] Tracked Balance`, the sync treats the sentinel as missing and queues a fresh `create_transaction`. The new id is then persisted in `state.yaml`, overwriting the stale one.
+Another device may have created the sentinel before this device's latest checkpoint or bootstrap date. If the current fetch and saved ID yield no active sentinel in the right account, YMCA searches that account's full history once. It skips this extra request when the original fetch already covered all history. Only the active sentinel enters the sync from that search, so older transactions stay outside the conversion and balance calculations.
 
-- Unit: [`tests/unit/test_balance.py`](../tests/unit/test_balance.py) — `test_sentinel_create_and_update_carry_the_green_flag` plus the adapter's `test_ynab_client_create_transaction_forwards_flag_color_when_set` / `test_ynab_client_update_transaction_forwards_flag_color_when_set`; [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_build_prepared_conversion_fetches_saved_sentinel_when_delta_is_empty`, `test_build_prepared_conversion_recreates_sentinel_when_user_deletes_it`, `test_execute_conversion_persists_new_sentinel_ids_in_state`.
-- Integration: not covered live; unit tests above cover sentinel re-creation.
+A missing, deleted, renamed or wrong-account row cannot serve as the sentinel. YMCA reuses an active replacement when available and creates one only if the search finds none.
+
+- [Conversion tests](../tests/unit/test_conversion.py) cover direct lookup and creation. [Offline discovery tests](../tests/workflows/test_sentinel_discovery.py) cover stale IDs, date boundaries and request counts.
+- The [live session](../tests/integration/test_z_integration_session_workflow.py) drops the local ID and verifies that applying recovers it without writing another sentinel.
 
 ### E30. Partial-clear transfer pairs on tracked accounts
+
+When `--account` selects only one side, YMCA preserves the other side's counted state in the shared memo. For a new nonzero transfer with both sides cleared, only the selected side gets counted. Syncing the other account later adds its contribution and promotes the marker to `[FX+]`.
 
 Transfer pairs share one YNAB memo, but local-currency tracking needs to know whether neither side, one side, or both sides have already been counted. YMCA therefore uses four transfer-aware marker states: `[FX]` for neither side counted, `[FX+]` for both, `[FX→]` when only the outflow side is counted, and `[FX←]` when only the inflow side is counted. When the second side clears, the marker promotes to `[FX+]`; when one side is un-cleared later, it demotes back to the directional form without losing the paired side's counted state.
 
@@ -275,7 +279,7 @@ Fix: every transactions fetch sends an explicit `since_date`. When no user-facin
 
 YNAB account transaction lists (including knowledge deltas) can return a transaction id that a subsequent `GET .../transactions/{id}` rejects with `404.2 resource_not_found`. Soft-deleted rows normally arrive with `deleted: true` and are skipped earlier; this path covers hard-missing ids (or a race where the row vanishes between list and detail).
 
-Behavior: the FX candidate loop catches that 404, skips the row with reason `missing`, and continues preparing other candidates. Non-404 detail failures still abort. Adapter errors for `get_transaction_detail` include `transaction_id=` so remaining failures are diagnosable. Saved-sentinel and paired-transfer-leg 404s remain handled separately (recreate sentinel / treat pair as not counted).
+The FX candidate loop catches that 404, skips the row with reason `missing`, and continues preparing other candidates. Non-404 detail failures still abort. Adapter errors for `get_transaction_detail` include `transaction_id=` so remaining failures are diagnosable. A missing sentinel triggers discovery (E29). YMCA excludes missing transfer legs from the balance.
 
 - Unit: [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_build_prepared_conversion_skips_missing_detail_404`, `test_build_prepared_conversion_reraises_non_404_detail_errors`; [`tests/unit/test_ynab_client.py`](../tests/unit/test_ynab_client.py) — `test_ynab_client_get_transaction_detail_wraps_exception`.
 - Integration: not forced live (requires a list/detail inconsistency the API does not expose for seeding).
@@ -293,3 +297,21 @@ This does not weaken the check. The projection cancels exactly the FX spread of 
 - Unit: [`tests/unit/test_balance.py`](../tests/unit/test_balance.py) — `test_pending_conversion_delta_rebases_the_drift_check`, `test_pending_conversion_delta_does_not_mask_unrelated_drift`; [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_build_prepared_conversion_populates_tracking_for_tracked_account`, `test_build_prepared_conversion_leaves_drift_baseline_alone_for_uncleared_rows`, `test_build_prepared_conversion_rebases_paired_transfer_leg_drift_baseline`.
 - Offline workflow: [`tests/workflows/test_offline_workflows.py`](../tests/workflows/test_offline_workflows.py) — `test_new_cleared_transaction_does_not_report_drift_workflow`, `test_hand_edited_converted_row_still_reports_drift_workflow`.
 - Integration: [`tests/integration/test_sync_cleared_conversion_drift.py`](../tests/integration/test_sync_cleared_conversion_drift.py) — seeds and converts a cleared row, enters a second cleared row, and asserts the next sync prepares the conversion while staying within tolerance.
+
+### E35. Pending changes in accounts omitted by `--account`
+
+If accounts A and B both changed, applying only A must leave B's changes available for the next sync. YMCA preserves the shared `server_knowledge` and saves A's checkpoint in `account_server_knowledge`. Advancing A separately also prevents a deleted `[FX+]` row in A from reducing its balance twice. A full apply clears overrides when the checkpoints align.
+
+The [offline workflows](../tests/workflows/test_offline_workflows.py) and [live session](../tests/integration/test_z_integration_session_workflow.py) exercise filtered sync followed by a full sync.
+
+### E36. Confirmation with no conversions
+
+A preview with zero conversions can still include tracking writes or a new local checkpoint. Confirmation applies those changes. Declining or reaching EOF preserves the existing sync state and records only API usage.
+
+The [CLI tests](../tests/unit/test_cli.py) cover state-only confirmation, invalid answers, EOF and non-interactive input.
+
+### E37. Other changes arrive during confirmation
+
+The post-write refresh can include a transaction that changed while the preview was open. If a row is unrelated to the writes or was deleted, YMCA keeps the affected account's preview checkpoint. The next sync picks up the change. Avoid editing the same transactions or running a second sync while a preview is open, since applying uses the prepared amounts and memos.
+
+The [offline workflows](../tests/workflows/test_offline_workflows.py) add a transaction during confirmation. The [live session](../tests/integration/test_z_integration_session_workflow.py) clears a different transaction during confirmation and verifies the next delta counts it.

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+import pytest
 from _pytest.capture import CaptureFixture
 from pytest import MonkeyPatch
 
@@ -196,6 +197,104 @@ def test_sync_bootstrap_and_account_filter_workflow(
     assert gateway.detail("txn-hkd").amount_milliunits == -1580
     assert gateway.detail("txn-gbp").amount_milliunits == -1000
     assert gateway.detail("txn-gbp").memo == "GBP spend"
+    partial = load_state(state_path).plans["personal"]
+    assert partial.server_knowledge is None
+    assert set(partial.account_server_knowledge) == {"travel_hkd"}
+
+    # A repeat can use the account checkpoint. Only GBP still needs a bootstrap.
+    assert main(["sync", "--apply", "--account", "travel_hkd"]) == 0
+    prompts: list[str] = []
+
+    def bootstrap(prompt: str) -> str:
+        prompts.append(prompt)
+        return "2026-04-01"
+
+    monkeypatch.setattr("builtins.input", bootstrap)
+    gateway.list_transactions_by_account_calls.clear()
+    assert main(["sync", "--apply"]) == 0
+    assert len(prompts) == 1
+    assert gateway.list_transactions_by_account_calls[0][-1] == (
+        partial.account_server_knowledge["travel_hkd"]
+    )
+    assert gateway.list_transactions_by_account_calls[1][2:] == (date(2026, 4, 1), None)
+    assert gateway.detail("txn-gbp").amount_milliunits == -1350
+    assert load_state(state_path).plans["personal"].account_server_knowledge == {}
+
+
+def test_transaction_added_during_confirmation_remains_pending(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path)
+    gateway = InMemoryGateway(
+        plan_id="plan-1",
+        plan_name="Example Plan",
+        accounts=(SimulatedAccount(id="acct-hkd", name="Travel HKD"),),
+        transactions=(SimulatedTransaction("first", date(2026, 4, 2), 7800, None, "acct-hkd"),),
+    )
+    _patch_cli_gateway(
+        monkeypatch, gateway=gateway, config_path=config_path, state_path=tmp_path / "state.yaml"
+    )
+
+    def confirm(prompt: str) -> str:
+        gateway.add_transaction(
+            SimulatedTransaction("next", date(2026, 4, 3), 7800, None, "acct-hkd")
+        )
+        return "yes"
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", confirm)
+    assert main(["sync", "--bootstrap-since", "2026-04-01"]) == 0
+    assert gateway.detail("next").memo is None
+    assert main(["sync", "--apply"]) == 0
+    assert [update.transaction_id for update in gateway.updates] == ["first", "next"]
+
+
+def test_filtered_apply_preserves_other_deltas_without_replaying_deletes(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    state_path = tmp_path / "state.yaml"
+    _write_config(config_path, track_local_balance=True, include_gbp=True)
+    gateway = InMemoryGateway(
+        plan_id="plan-1",
+        plan_name="Example Plan",
+        accounts=(
+            SimulatedAccount(id="acct-hkd", name="Travel HKD"),
+            SimulatedAccount(id="acct-gbp", name="Travel GBP"),
+        ),
+        transactions=(
+            SimulatedTransaction(
+                "counted", date(2026, 4, 2), -7800, None, "acct-hkd", cleared="cleared"
+            ),
+        ),
+    )
+    _patch_cli_gateway(monkeypatch, gateway=gateway, config_path=config_path, state_path=state_path)
+    assert main(["sync", "--apply", "--bootstrap-since", "2026-04-01"]) == 0
+    prior = load_state(state_path).plans["personal"]
+    sentinel = prior.sentinel_ids["travel_hkd"]
+    assert gateway.detail(sentinel).memo == "-7.80 HKD [YMCA-BAL]"
+
+    gateway.add_transaction(SimulatedTransaction("gbp", date(2026, 4, 3), -1000, None, "acct-gbp"))
+    gateway.delete_transaction("plan-1", "counted")
+    assert main(["sync", "--apply", "--account", "travel_hkd", "--account", "travel_hkd"]) == 0
+    assert gateway.detail(sentinel).memo == "0.00 HKD [YMCA-BAL]"
+    assert gateway.detail("gbp").memo is None
+    partial = load_state(state_path).plans["personal"]
+    assert partial.server_knowledge == prior.server_knowledge
+    assert set(partial.account_server_knowledge) == {"travel_hkd"}
+
+    gateway.list_transactions_by_account_calls.clear()
+    assert main(["sync", "--apply", "--account", "travel_hkd", "--account", "travel_gbp"]) == 0
+    assert [call[-1] for call in gateway.list_transactions_by_account_calls[:2]] == [
+        partial.account_server_knowledge["travel_hkd"], prior.server_knowledge
+    ]
+    assert gateway.detail("gbp").amount_milliunits == -1350
+    assert gateway.detail(sentinel).memo == "0.00 HKD [YMCA-BAL]"
+    final = load_state(state_path).plans["personal"]
+    assert final.server_knowledge != prior.server_knowledge
+    assert final.account_server_knowledge == {}
 
 
 def test_tracking_uncleared_then_cleared_updates_sentinel(
@@ -478,10 +577,12 @@ def test_hand_edited_converted_row_still_reports_drift_workflow(
     assert "ymca sync --rebuild-balance" in drifted_output.out
 
 
+@pytest.mark.parametrize("filtered", [False, True])
 def test_transfer_tracking_partial_clear_workflow(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
     capsys: CaptureFixture[str],
+    filtered: bool,
 ) -> None:
     config_path = tmp_path / "config.yaml"
     state_path = tmp_path / "state.yaml"
@@ -539,7 +640,7 @@ fx_rates:
                 transfer_account_id="acct-out",
                 transfer_transaction_id="txn-out",
                 payee_name="Move",
-                cleared="uncleared",
+                cleared="cleared" if filtered else "uncleared",
             ),
         ),
     )
@@ -550,15 +651,21 @@ fx_rates:
         state_path=state_path,
     )
 
-    first_exit = main(["sync", "--apply", "--bootstrap-since", "2026-04-01"])
+    scope = ["--account", "wallet_out"] if filtered else []
+    first_exit = main(["sync", "--apply", "--bootstrap-since", "2026-04-01", *scope])
     first_output = capsys.readouterr()
 
     assert first_exit == 0
-    assert "Sentinel writes: 2 (2 created)" in first_output.out
+    created = 1 if filtered else 2
+    assert f"Sentinel writes: {created} ({created} created)" in first_output.out
     assert gateway.detail("txn-out").memo == "Move | [FX→] +/-12.34 HKD (rate: 7.8 HKD/USD)"
     assert gateway.detail("txn-in").memo == "Move | [FX→] +/-12.34 HKD (rate: 7.8 HKD/USD)"
 
-    gateway.set_cleared("txn-in", "cleared")
+    if filtered:
+        # The incoming leg is already cleared, but its balance hasn't been synced.
+        monkeypatch.setattr("builtins.input", lambda _: "2026-04-01")
+    else:
+        gateway.set_cleared("txn-in", "cleared")
 
     second_exit = main(["sync", "--apply"])
     second_output = capsys.readouterr()

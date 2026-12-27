@@ -501,6 +501,8 @@ def test_execute_conversion_batches_writes_per_account() -> None:
         "txn-3",
     )
     assert outcome.saved_server_knowledge == 61
+    # One account was read earlier. Its next delta must start at its own snapshot.
+    assert outcome.new_state.plans["personal"].account_server_knowledge == {"travel_hkd": 60}
 
 
 def test_build_prepared_conversion_processes_transfer_once_with_plus_minus_prefix() -> None:
@@ -691,7 +693,7 @@ def test_build_prepared_conversion_marks_partial_tracked_transfer_with_arrow() -
         state=AppState(version=1, plans={}),
         gateway=gateway,
         selected_account_aliases=(),
-        bootstrap_since=date(2026, 4, 1),
+        bootstrap_since=FULL_HISTORY_SINCE_DATE,
         prompt_for_start_date=lambda: date(2026, 4, 1),
     )
 
@@ -1480,7 +1482,7 @@ def test_build_prepared_conversion_populates_tracking_for_tracked_account() -> N
         state=AppState(version=1, plans={}),
         gateway=gateway,
         selected_account_aliases=(),
-        bootstrap_since=date(2026, 4, 1),
+        bootstrap_since=FULL_HISTORY_SINCE_DATE,
         prompt_for_start_date=lambda: date(2026, 4, 1),
     )
 
@@ -1549,7 +1551,7 @@ def test_build_prepared_conversion_leaves_drift_baseline_alone_for_uncleared_row
         state=AppState(version=1, plans={}),
         gateway=gateway,
         selected_account_aliases=(),
-        bootstrap_since=date(2026, 4, 1),
+        bootstrap_since=FULL_HISTORY_SINCE_DATE,
         prompt_for_start_date=lambda: date(2026, 4, 1),
     )
 
@@ -1666,7 +1668,7 @@ def test_build_prepared_conversion_rebases_paired_transfer_leg_drift_baseline() 
         state=AppState(version=1, plans={}),
         gateway=gateway,
         selected_account_aliases=(),
-        bootstrap_since=date(2026, 4, 1),
+        bootstrap_since=FULL_HISTORY_SINCE_DATE,
         prompt_for_start_date=lambda: date(2026, 4, 1),
     )
 
@@ -2280,7 +2282,10 @@ def test_build_prepared_conversion_treats_404_saved_sentinel_as_missing() -> Non
         },
         transaction_details={},
         transaction_snapshots_by_account={
-            "acct-1": [TransactionSnapshot(transactions=(), server_knowledge=42)]
+            "acct-1": [
+                TransactionSnapshot(transactions=(), server_knowledge=42),
+                TransactionSnapshot(transactions=(), server_knowledge=42),  # sentinel search
+            ]
         },
     )
     state = AppState(
@@ -2338,7 +2343,10 @@ def test_build_prepared_conversion_recreates_sentinel_when_user_deletes_it() -> 
             )
         },
         transaction_snapshots_by_account={
-            "acct-1": [TransactionSnapshot(transactions=(), server_knowledge=42)]
+            "acct-1": [
+                TransactionSnapshot(transactions=(), server_knowledge=42),
+                TransactionSnapshot(transactions=(), server_knowledge=42),  # sentinel search
+            ]
         },
     )
     state = AppState(
@@ -2415,7 +2423,8 @@ def test_build_prepared_conversion_skips_saved_renamed_sentinel_from_fx_pipeline
                         ),
                     ),
                     server_knowledge=43,
-                )
+                ),
+                TransactionSnapshot(transactions=(), server_knowledge=43),  # sentinel search
             ]
         },
     )
@@ -2511,7 +2520,7 @@ def test_execute_conversion_persists_new_sentinel_ids_in_state() -> None:
         state=AppState(version=1, plans={}),
         gateway=gateway,
         selected_account_aliases=(),
-        bootstrap_since=date(2026, 4, 1),
+        bootstrap_since=FULL_HISTORY_SINCE_DATE,
         prompt_for_start_date=lambda: date(2026, 4, 1),
     )
     outcome = execute_conversion(

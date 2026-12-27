@@ -739,8 +739,8 @@ def build_plan_config(plan_name: str, account_plan: IntegrationAccountPlan) -> P
 def empty_app_state() -> AppState:
     """Return an :class:`AppState` suitable for integration runs.
 
-    Integration tests don't persist state to disk; they build a fresh empty
-    state each run so the ``bootstrap`` code paths are consistently exercised.
+    Each scenario starts from a fresh state. CLI steps persist it only in
+    the test's temporary directory.
     """
     return AppState(version=1, plans={})
 

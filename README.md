@@ -15,7 +15,7 @@ It is designed for a local, privacy-friendly workflow:
 - Converts enabled foreign-currency accounts into the configured base currency.
 - Rounds the uploaded base-currency amount to the nearest cent so YNAB's displayed account balance equals the sum of stored transaction amounts.
 - Appends a deterministic FX memo marker like `[FX] -123.45 HKD (rate: 7.8 HKD/USD)` (the `rate:` value is rounded to three decimal places for the memo; conversion still uses your full configured rate).
-- Dry-runs by default and only writes when you pass `--apply`.
+- Previews changes and asks for confirmation in a terminal. Use `--apply` to skip confirmation.
 - Stores YNAB `server_knowledge` locally after successful apply runs.
 - Optionally maintains a running **source-currency balance** per account on a dedicated sentinel transaction, so you can see at a glance that your HKD-denominated account is sitting at `1,234.56 HKD [YMCA-BAL]` even though YNAB only shows the USD-converted figure.
 
@@ -61,17 +61,13 @@ uv run ymca config check
 uv run ymca discover
 ```
 
-6. Run a dry conversion preview:
+6. Preview the sync and review the proposed changes.
 
 ```bash
 uv run ymca sync
 ```
 
-7. Apply the updates once the preview looks right:
-
-```bash
-uv run ymca sync --apply
-```
+7. Enter `y` to apply the preview in the same run. Press Enter to leave it as a dry run.
 
 ## Config File
 
@@ -171,13 +167,15 @@ Check config and credentials:
 uv run ymca config check
 ```
 
-Dry-run sync:
+Preview sync and choose whether to apply it.
 
 ```bash
 uv run ymca sync
 ```
 
-Apply sync:
+Confirmation reuses the preview. Only the writes and the usual post-write refresh remain. Redirecting input or output keeps the default run dry.
+
+Apply immediately without the confirmation prompt.
 
 ```bash
 uv run ymca sync --apply
@@ -195,7 +193,7 @@ Bootstrap from a specific date:
 uv run ymca sync --bootstrap-since 2025-01-01
 ```
 
-If you pass `--bootstrap-since`, it takes precedence for that run and ignores saved `server_knowledge`.
+The date overrides saved sync checkpoints for this run.
 
 Rebuild the local-currency sentinel for every tracked account in scope:
 
@@ -216,12 +214,12 @@ Default state path:
 State stores:
 
 - resolved YNAB budget and account IDs
-- the last saved `server_knowledge` per configured plan alias
-- the YNAB transaction id of each tracked account's local-currency sentinel (`sentinel_ids` map). This is persisted on every successful `--apply` run and used on the next run to look the sentinel up directly, so a quiet delta that returns zero transactions still updates the right row.
+- a shared `server_knowledge` checkpoint and any `account_server_knowledge` overrides by account alias
+- each tracked account's sentinel transaction ID in `sentinel_ids`
 
-Normal `sync` runs use saved `server_knowledge` when present. On a first run with no saved knowledge, YMCA asks for a bootstrap start date unless you provide `--bootstrap-since`.
+Applying a sync for a subset of enabled accounts advances only those accounts' checkpoints. The next full sync picks up changes in the other accounts and avoids processing deletions twice. If any accounts need an initial date, YMCA asks once unless you supply `--bootstrap-since`.
 
-Dry runs do not save state. Successful `--apply` runs do save state.
+Confirming a preview and using `--apply` both save sync state. A dry run records only API usage.
 
 ## Conversion Behavior
 
@@ -242,11 +240,13 @@ Why a sentinel transaction? The YNAB public API does not expose an "update accou
 
 - Payee: `[YMCA] Tracked Balance`
 - Cleared status: `reconciled` (to keep it out of the "needs clearing" bucket in the YNAB UI)
-- Flag color: `green` (makes it easy to spot in the register; re-applied on every run so a hand-cleared flag is restored automatically)
+- The green flag makes the sentinel easy to spot in the register. YMCA sets it whenever it writes the sentinel.
 - Amount: `0` (so it doesn't affect YNAB's cleared balance)
 - Memo: `1,234.56 HKD [YMCA-BAL]`
 
-Open the sentinel in the YNAB register and the memo shows the current source-currency balance in a compact, stable format. Older verbose sentinel memos are still readable and get normalized to this compact form on the next write. YMCA keeps exactly one sentinel per tracked account and only creates or updates it when the desired sentinel shape changes.
+Open the sentinel in the YNAB register to see the current source-currency balance. YMCA still reads older verbose memos and normalizes them on the next write.
+
+If another device created the sentinel, YMCA looks for it in that account's history before creating one. Applying the sync saves the ID even when the balance is unchanged, so later runs can look it up directly.
 
 Per-run behavior (delta mode, i.e. every normal `ymca sync`):
 
@@ -261,7 +261,7 @@ On every delta run the engine checks `was_counted` (derived from the bracket) ag
 |---------------|---------------------|--------|
 | False | False | No-op. |
 | False | True  | **Add** source amount, flip marker to `[FX+]`. |
-| True  | False | **Subtract** source amount, flip marker to `[FX]`. |
+| True  | False | **Subtract** source amount. Flip to `[FX]` if the row is still active. |
 | True  | True  | No-op (prevents the `cleared → reconciled` double-count). |
 
 In practice this handles every ordinary YNAB operation on a tracked row: `uncleared → cleared/reconciled`, `cleared → reconciled`, `cleared → uncleared`, `cleared → deleted`, even flip-flops like `cleared → uncleared → cleared` (net zero). Legacy `(FX rate: ...)` memos get migrated to the new form on first touch.

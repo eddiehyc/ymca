@@ -102,11 +102,11 @@ fx_rates:
     assert "YNAB API requests: 2 this run; 2 / 200 in the rolling hour" in captured.out
 
 
-def test_sync_apply_updates_state_file(
+@pytest.fixture
+def sync_gateway(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
-    capsys: CaptureFixture[str],
-) -> None:
+) -> FakeGateway:
     config_path = tmp_path / "config.yaml"
     state_path = tmp_path / "state.yaml"
     config_path.write_text(
@@ -129,8 +129,6 @@ fx_rates:
 """,
         encoding="utf-8",
     )
-
-    from datetime import date
 
     gateway = FakeGateway(
         plans=(RemotePlan(id="plan-1", name="Example Plan"),),
@@ -182,18 +180,132 @@ fx_rates:
         lambda **_: "secret",
     )
     monkeypatch.setattr("ymca.cli.YnabClient", lambda api_key: FakeGatewayContext(gateway))
+    return gateway
+
+
+def test_sync_apply_updates_state_file(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+    sync_gateway: FakeGateway,
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("--apply must skip confirmation"))
 
     exit_code = main(["sync", "--apply", "--bootstrap-since", "2026-04-01"])
     captured = capsys.readouterr()
 
     assert exit_code == 0
     assert "Mode: APPLY" in captured.out
+    assert "Mode: DRY RUN" not in captured.out
     assert "Writes applied: 1" in captured.out
     assert "this run;" in captured.out
     assert "/ 200 in the rolling hour" in captured.out
-    saved_state = load_state(state_path)
+    saved_state = load_state(tmp_path / "state.yaml")
     assert saved_state.plans["personal"].server_knowledge == 55
-    assert len(saved_state.api_request_times) > 0
+    assert len(saved_state.api_request_times) == sync_gateway.request_count == 6
+
+
+def test_sync_confirms_preview_without_repeating_reads(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+    sync_gateway: FakeGateway,
+) -> None:
+    def confirm(prompt: str) -> str:
+        output = capsys.readouterr().out
+        assert "Mode: DRY RUN" in output
+        assert "Prepared updates: 1" in output
+        assert "[FX] 12.34 HKD" in output
+        assert "[y/N]" in prompt
+        assert not sync_gateway.updates
+        assert sync_gateway.request_count == 4
+        return " YES "
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", confirm)
+    assert main(["sync", "--bootstrap-since", "2026-04-01"]) == 0
+
+    output = capsys.readouterr().out
+    assert "Prepared updates:" not in output
+    assert "Writes applied: 1" in output
+    assert "YNAB API requests: 6 this run; 6 / 200" in output
+    assert len(sync_gateway.update_batches) == 1
+    assert [call[-1] for call in sync_gateway.list_transactions_by_account_calls] == [None, 44]
+    saved_state = load_state(tmp_path / "state.yaml")
+    assert saved_state.plans["personal"].server_knowledge == 55
+    assert len(saved_state.api_request_times) == 6
+
+
+@pytest.mark.parametrize("answer", ["n", "no", "", None])
+def test_sync_declines_keep_dry_run_and_record_reads(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+    sync_gateway: FakeGateway,
+    answer: str | None,
+) -> None:
+    prompts: list[str] = []
+
+    def decline(prompt: str) -> str:
+        prompts.append(prompt)
+        if answer is None:
+            raise EOFError
+        return answer
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", decline)
+    assert main(["sync", "--bootstrap-since", "2026-04-01"]) == 0
+
+    assert len(prompts) == 1
+    output = capsys.readouterr().out
+    assert output.count("Mode: DRY RUN") == 1
+    assert "Writes applied:" not in output
+    assert not sync_gateway.updates
+    saved_state = load_state(tmp_path / "state.yaml")
+    assert not saved_state.plans
+    assert len(saved_state.api_request_times) == sync_gateway.request_count == 4
+
+
+@pytest.mark.parametrize(("stdin_tty", "stdout_tty"), [(False, True), (True, False)])
+def test_sync_noninteractive_stays_dry(
+    stdin_tty: bool,
+    stdout_tty: bool,
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+    sync_gateway: FakeGateway,
+) -> None:
+    monkeypatch.setattr("sys.stdin.isatty", lambda: stdin_tty)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: stdout_tty)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("unexpected prompt"))
+    assert main(["sync", "--bootstrap-since", "2026-04-01"]) == 0
+    assert "Mode: DRY RUN" in capsys.readouterr().out
+    assert not sync_gateway.updates
+    assert not load_state(tmp_path / "state.yaml").plans
+
+
+def test_sync_can_confirm_a_checkpoint_without_writes(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+    sync_gateway: FakeGateway,
+) -> None:
+    sync_gateway.transaction_snapshots_by_account["acct-1"].pop(0)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    answers = iter(["maybe", "y"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    assert main(["sync", "--bootstrap-since", "2026-04-01"]) == 0
+    output = capsys.readouterr()
+    assert "Prepared updates: 0" in output.out
+    assert "Writes applied: 0" in output.out
+    assert "Please enter" in output.err
+    assert sync_gateway.request_count == 3
+    assert load_state(tmp_path / "state.yaml").plans["personal"].server_knowledge == 55
 
 
 def test_discover_hides_closed_accounts(
@@ -351,6 +463,18 @@ def test_prompt_for_start_date_retries_until_valid_input(
 
     assert result == date(2026, 4, 1)
     assert "Invalid date" in captured.err
+
+
+def test_missing_bootstrap_input_explains_start_date_flag(
+    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str], sync_gateway: FakeGateway
+) -> None:
+    def no_input(prompt: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", no_input)
+    assert main(["sync", "--apply"]) == 1
+    assert "--bootstrap-since YYYY-MM-DD" in capsys.readouterr().err
+    assert not sync_gateway.updates
 
 
 def test_print_conversion_summary_rejects_unexpected_outcome_type() -> None:
@@ -696,6 +820,13 @@ def test_sync_summary_prints_contributions_and_ambiguous_transfers(
                     amount_milliunits=0,
                     memo="stub",
                 ),
+                memo_flips=(
+                    TransactionUpdateRequest(
+                        transaction_id="t1",
+                        amount_milliunits=None,
+                        memo="[FX+] 1.00 HKD (rate: 7.8 HKD/USD)",
+                    ),
+                ),
             ),
         ),
         rebuild_balance=True,
@@ -711,6 +842,8 @@ def test_sync_summary_prints_contributions_and_ambiguous_transfers(
     _print_conversion_summary(outcome)
     captured = capsys.readouterr()
 
+    assert "Prepared updates: 0" in captured.out
+    assert "Tracking memo updates: 1" in captured.out
     assert "Rows" in captured.out
     assert "│ update " in captured.out
     assert "Ambiguous 0-amount transfers (skipped):" in captured.out

@@ -29,17 +29,17 @@ List visible YNAB plans and their open accounts. Closed and deleted accounts are
 - Unit: [`tests/unit/test_cli.py`](../tests/unit/test_cli.py) — `test_discover_hides_closed_accounts`, `test_discover_reports_when_no_plans_are_returned`, `test_discover_reports_when_plan_has_no_accounts`.
 - Integration: [`tests/integration/test_discover_workflow.py`](../tests/integration/test_discover_workflow.py).
 
-## W4. `ymca sync` (dry run)
+## W4. `ymca sync` (preview and confirm)
 
-Build the set of planned transaction updates without writing anything back. State file is not updated.
+On a terminal, review the proposed conversions and tracking changes. Type `y` or `yes` to apply them without repeating the reads. Press Enter or answer `n` or `no` to stop after the preview. EOF at confirmation and redirected input or output also leave the run as a preview. A preview alone records only API usage.
 
-- Unit: [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — multiple coverage tests including `test_execute_conversion_dry_run_returns_without_writing`.
+- [CLI tests](../tests/unit/test_cli.py) cover confirmation, cancellation, request counts and saving a checkpoint with no remote writes. [Conversion tests](../tests/unit/test_conversion.py) verify dry runs perform no writes.
 - Offline workflow: [`tests/workflows/test_offline_workflows.py`](../tests/workflows/test_offline_workflows.py) — `test_sync_apply_then_quiet_delta_workflow`.
-- Integration: [`tests/integration/test_z_integration_session_workflow.py`](../tests/integration/test_z_integration_session_workflow.py) — dry-run assertions run inside the consolidated session (`build_prepared_conversion` before the first apply).
+- The [live session](../tests/integration/test_z_integration_session_workflow.py) confirms a preview and checks that plan discovery runs once.
 
 ## W5. `ymca sync --apply`
 
-Persist converted amounts and memos to YNAB. Also saves refreshed `server_knowledge` to local state on success.
+Skip confirmation, apply the changes to YNAB and save the resulting sync checkpoints locally.
 
 - Unit: [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_execute_conversion_saves_follow_up_server_knowledge`, `test_execute_conversion_batches_writes_per_account`; [`tests/unit/test_cli.py`](../tests/unit/test_cli.py) — `test_sync_apply_updates_state_file`.
 - Offline workflow: [`tests/workflows/test_offline_workflows.py`](../tests/workflows/test_offline_workflows.py) — `test_sync_apply_then_quiet_delta_workflow`.
@@ -47,7 +47,7 @@ Persist converted amounts and memos to YNAB. Also saves refreshed `server_knowle
 
 ## W6. `ymca sync --bootstrap-since YYYY-MM-DD`
 
-Force the run to ignore saved `server_knowledge` and sync transactions from the given date.
+Ignore saved checkpoints for this run and sync transactions from the given date.
 
 - Unit: [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_build_prepared_conversion_bootstrap_since_overrides_saved_server_knowledge`; [`tests/unit/test_cli.py`](../tests/unit/test_cli.py) — `test_parse_date_argument_rejects_invalid_iso_date`, `test_parse_date_argument_accepts_iso_date`, `test_prompt_for_start_date_retries_until_valid_input`.
 - Offline workflow: [`tests/workflows/test_offline_workflows.py`](../tests/workflows/test_offline_workflows.py) — `test_sync_bootstrap_and_account_filter_workflow`.
@@ -57,9 +57,10 @@ Force the run to ignore saved `server_knowledge` and sync transactions from the 
 
 Limit the sync to one or more configured account aliases. Unknown or disabled aliases raise `UserInputError`.
 
+Applying a subset leaves the shared checkpoint unchanged and saves each selected account's progress separately. A subsequent sync resumes each account from its own checkpoint or the shared fallback. When all enabled accounts are in sync, a full apply updates the shared checkpoint and clears redundant overrides.
+
 - Unit: [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) — `test_build_prepared_conversion_raises_for_unknown_account_alias`.
-- Offline workflow: [`tests/workflows/test_offline_workflows.py`](../tests/workflows/test_offline_workflows.py) — `test_sync_bootstrap_and_account_filter_workflow`.
-- Integration: [`tests/integration/test_sync_bootstrap_and_filter.py`](../tests/integration/test_sync_bootstrap_and_filter.py).
+- [Offline workflows](../tests/workflows/test_offline_workflows.py) and the [live session](../tests/integration/test_z_integration_session_workflow.py) cover filtered applies and subsequent syncs. The [bootstrap integration test](../tests/integration/test_sync_bootstrap_and_filter.py) checks account selection.
 
 ## W8. Legacy memo migration (deprecated helper)
 
@@ -93,7 +94,11 @@ Script: [`deprecated/one_off_scripts/get_account_delta.py`](../deprecated/one_of
 
 ## W11. `ymca sync` with local currency tracking
 
-Opt-in, per-account. When an account has `track_local_balance: true`, `ymca sync` additionally maintains a source-currency running balance on a dedicated YNAB sentinel transaction (payee name `[YMCA] Tracked Balance`, amount `0`, cleared status `reconciled`). Balance updates are delta-based: a new cleared/reconciled transaction adds to the balance, a subsequent delete of such a transaction subtracts; uncleared transitions are not tracked (see E24, E25). Quiet deltas with no balance change leave the sentinel untouched. Transfer pairs still share one YNAB memo, so partial-clear states use directional transfer markers (`[FX→]` / `[FX←]`) to preserve which side is currently counted. If a tracked memo flip would target a transfer transaction with split categories, YMCA stops and tells the user to update that memo manually in the YNAB web UI. Tolerance check at the end of the run warns if the tracked balance drifts beyond `0.02` stronger-currency units vs YNAB's `cleared_balance`, rebased onto the balance this run's own FX writes will produce (see E34).
+Enable `track_local_balance: true` to maintain a source-currency balance on a zero-amount, reconciled transaction with payee `[YMCA] Tracked Balance`. Clearing a transaction adds its value. Deleting or unclearing it reverses that contribution (E23). Quiet deltas leave the sentinel untouched.
+
+An account added on another device can already have a sentinel outside the current delta. YMCA reuses that row and caches its ID on apply, even when the memo needs no update. The [sentinel discovery workflows](../tests/workflows/test_sentinel_discovery.py) and [live session](../tests/integration/test_z_integration_session_workflow.py) cover this case.
+
+Transfers share one memo. Directional markers (`[FX→]` / `[FX←]`) identify the counted side when only one has cleared. If a split transfer needs a memo change, YMCA stops and asks for a manual edit in YNAB. The drift check warns when the tracked balance differs from the projected cleared balance by over `0.02` stronger-currency units (E34).
 
 - Unit: [`tests/unit/test_conversion.py`](../tests/unit/test_conversion.py) and [`tests/unit/test_balance.py`](../tests/unit/test_balance.py) — covers the transition matrix, transfer marker states, sentinel upsert, tolerance math.
 - Offline workflow: [`tests/workflows/test_offline_workflows.py`](../tests/workflows/test_offline_workflows.py) — `test_tracking_uncleared_then_cleared_updates_sentinel`, `test_local_currency_tracking_lifecycle_workflow`, `test_transfer_tracking_partial_clear_workflow`, `test_new_cleared_transaction_does_not_report_drift_workflow`, `test_hand_edited_converted_row_still_reports_drift_workflow`.

@@ -75,6 +75,16 @@ def test_load_state_raises_when_server_knowledge_is_not_int(tmp_path: Path) -> N
         load_state(state_path)
 
 
+@pytest.mark.parametrize("invalid", ["[]", "{hkd: true}", "{hkd: '42'}", "{'': 42}"])
+def test_load_state_validates_account_checkpoints(tmp_path: Path, invalid: str) -> None:
+    path = tmp_path / "state.yaml"
+    path.write_text(
+        f"plans:\n  personal:\n    account_server_knowledge: {invalid}\n", encoding="utf-8"
+    )
+    with pytest.raises(StateError, match="account_server_knowledge"):
+        load_state(path)
+
+
 def test_save_state_round_trips_values(tmp_path: Path) -> None:
     state_path = tmp_path / "state.yaml"
     state = AppState(
@@ -95,6 +105,8 @@ def test_save_state_round_trips_values(tmp_path: Path) -> None:
     assert round_tripped.plans["personal"].plan_id == "plan-1"
     assert round_tripped.plans["personal"].account_ids == {"hkd": "acct-1"}
     assert round_tripped.plans["personal"].server_knowledge == 7
+    assert round_tripped.plans["personal"].account_server_knowledge == {}
+    assert "account_server_knowledge" not in state_path.read_text(encoding="utf-8")
     assert round_tripped.api_request_times == ()
 
 
